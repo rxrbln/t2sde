@@ -1,0 +1,1437 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/dosbox/dynrec-riscv64.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+dynrec: add RISC-V RV64 backend
+
+RV64 backend for RVA23 hosts using Zba and Zbb, derived from the sparc64
+and mips64 ones and using the generic hooks. 32bit values are kept
+sign-extended as required by the LP64 ABI, globals and helpers are reached
+with auipc from a code cache mapped near the executable. Memory and stack
+accesses look up the TLB inline, branch conditions, the carry into ADC/SBB,
+flag-setting ALU operations, shifts and INC/DEC as well as FPU arithmetic,
+stack and loads/stores are inline. Block links are patched to jal or
+auipc/jalr, computed targets missing link[0] are looked up in the global
+target table, unused call stanza slots are jumped over. The slow path of
+inline byte and word writes stores into the unchained single plane VGA
+window directly.
+
+The code generated for unaligned accesses is selected per CPU with
+riscv_hwprobe: with fast misaligned scalar accesses guest memory accesses
+only leave the inline path when crossing a page, otherwise unaligned
+accesses take the generic code. The instruction cache is synchronized with
+the flush syscall only: a local fence.i with the per thread fence.i on
+migration (PR_RISCV_SET_ICACHE_FLUSH_CTX) left stale instructions at fresh
+block starts on the SpacemiT X100 (SIGILL at a valid instruction).
+
+Performance on a SpacemiT K3 (X100 at 2.0 GHz), DOSBox cycles=max,
+machine=svga_s3, SB Pro, measured under Xvfb, single runs:
+
+  Test                    first version   this version
+  Doom -timedemo demo3     88.9 fps       120.5 fps
+                          (840 rt)        (620 rt, 2134 gametics)
+  Quake +timedemo demo1    35.4 fps        51.4 fps
+                          (27.4 s)        (18.8 s, 969 frames)
+  3DBENCH2                126.9           182.9
+  PCPBENCH 101             33.7 fps        36.7 fps
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -6780,6 +6780,14 @@ $as_echo "Alpha" >&6; }
+     CFLAGS="$CFLAGS -mieee"
+     CXXFLAGS="$CXXFLAGS -mieee"
+     ;;
++   riscv64*)
++    $as_echo "#define C_TARGETCPU RISCV64" >>confdefs.h
++
++    { $as_echo "$as_me:${as_lineno-$LINENO}: result: RISC-V 64bit" >&5
++$as_echo "RISC-V 64bit" >&6; }
++    c_targetcpu="riscv64"
++    c_unalignedmemory=yes
++    ;;
+    m68k*)
+     $as_echo "#define C_TARGETCPU M68K" >>confdefs.h
+ 
+@@ -6895,7 +6903,7 @@ $as_echo "yes" >&6; }
+ $as_echo "no, using dynamic-x86" >&6; }
+     fi
+   else
+-    if test x$c_targetcpu = xx86_64 -o x$c_targetcpu = xpowerpc -o x$c_targetcpu = xppc64le -o x$c_targetcpu = xalpha -o x$c_targetcpu = xmips64 -o x$c_targetcpu = xmipsel; then
++    if test x$c_targetcpu = xx86_64 -o x$c_targetcpu = xpowerpc -o x$c_targetcpu = xppc64le -o x$c_targetcpu = xalpha -o x$c_targetcpu = xmips64 -o x$c_targetcpu = xmipsel -o x$c_targetcpu = xriscv64; then
+         $as_echo "#define C_DYNREC 1" >>confdefs.h
+ 
+         { $as_echo "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -294,6 +294,12 @@ case "$host_cpu" in
+     CFLAGS="$CFLAGS -mieee"
+     CXXFLAGS="$CXXFLAGS -mieee"
+     ;;
++   riscv64*)
++    AC_DEFINE(C_TARGETCPU,RISCV64)
++    AC_MSG_RESULT(RISC-V 64bit)
++    c_targetcpu="riscv64"
++    c_unalignedmemory=yes
++    ;;
+    m68k*)
+     AC_DEFINE(C_TARGETCPU,M68K)
+     AC_MSG_RESULT(Motorola 68000)
+@@ -368,7 +374,7 @@ dnl x86 only enable it if dynamic-x86 is disabled.
+         AC_MSG_RESULT([no, using dynamic-x86])
+     fi
+   else 
+-    if test x$c_targetcpu = xx86_64 -o x$c_targetcpu = xpowerpc -o x$c_targetcpu = xppc64le -o x$c_targetcpu = xalpha -o x$c_targetcpu = xmips64 -o x$c_targetcpu = xmipsel; then
++    if test x$c_targetcpu = xx86_64 -o x$c_targetcpu = xpowerpc -o x$c_targetcpu = xppc64le -o x$c_targetcpu = xalpha -o x$c_targetcpu = xmips64 -o x$c_targetcpu = xmipsel -o x$c_targetcpu = xriscv64; then
+         AC_DEFINE(C_DYNREC,1)
+         AC_MSG_RESULT(yes)
+     else      
+diff --git a/src/cpu/core_dynrec/risc_riscv64.h b/src/cpu/core_dynrec/risc_riscv64.h
+new file mode 100644
+--- /dev/null
++++ b/src/cpu/core_dynrec/risc_riscv64.h
+@@ -0,0 +1,1339 @@
++/*
++ *  Copyright (C) 2002-2019  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License along
++ *  with this program; if not, write to the Free Software Foundation, Inc.,
++ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
++ */
++
++// RISC-V RV64 little-endian backend (RVA23: Zba, Zbb), derived from the
++// sparc64 and mips64 backends. As required by the LP64 ABI 32bit values are
++// kept sign-extended in the 64bit registers, the W operations do so.
++
++// debugging
++#define __ASSERT(x,...) \
++	{ if(!(x)) { fprintf(stderr, "ASSERT:" __VA_ARGS__); abort(); } }
++
++// try to use non-flags generating functions if possible
++#define DRC_FLAGS_INVALIDATION
++// try to replace _simple functions by code
++#define DRC_FLAGS_INVALIDATION_DCODE
++
++// type with the same size as a pointer
++#define DRC_PTR_SIZE_IM Bit64u
++
++// calling convention modifier
++#define DRC_FC /* nothing */
++#define DRC_CALL_CONV /* nothing */
++
++#define DRC_USE_REGS_ADDR
++#define DRC_USE_SEGS_ADDR
++
++// register mapping
++enum HostReg {
++	HOST_ZERO=0,
++	HOST_RA,
++	HOST_SP,
++	HOST_GP,
++	HOST_TP,
++	HOST_T0,	// scratch: address calculation
++	HOST_T1,	// scratch: constants, TLB entry
++	HOST_T2,	// scratch: values
++	HOST_S0,	// points to lflags
++	HOST_S1,	// FC_ADDR
++	HOST_A0,	// parameters, return value
++	HOST_A1,
++	HOST_A2,
++	HOST_A3,
++	HOST_A4,
++	HOST_A5,
++	HOST_A6,
++	HOST_A7,	// TEMP_REG_DRC
++	HOST_S2,	// points to Segs
++	HOST_S3,	// points to cpu_regs
++	HOST_S4,	// points to current CacheBlockDynRec (decode.block)
++	HOST_S5,	// points to fpu
++	HOST_S6,	// points to core_dynrec
++	HOST_S7,	// points to cache
++	HOST_S8,	// points to cache_blocks
++	HOST_S9,	// points to paging.tlb.read
++	HOST_S10,	// points to paging.tlb.write
++	HOST_S11,	// generic non-volatile (used for inline adc/sbb)
++	HOST_T3,	// scratch
++	HOST_T4,
++	HOST_T5,
++	HOST_T6,
++
++	HOST_NONE
++};
++
++static const HostReg RegParams[] = {
++	HOST_A0, HOST_A1, HOST_A2, HOST_A3, HOST_A4, HOST_A5
++};
++
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++// misaligned scalar accesses handled fast in hardware, from riscv_hwprobe
++static bool rv_misaligned_fast = false;
++
++static void rv_probe_hwcaps(void) {
++#if defined(__NR_riscv_hwprobe)
++	// MISALIGNED_SCALAR_PERF (key 9) since Linux 6.11, before CPUPERF_0 (5)
++	struct { Bit64s key; Bit64u value; } p[2] = { { 9, 0 }, { 5, 0 } };
++	if (syscall(__NR_riscv_hwprobe, p, 2, 0, NULL, 0)) return;
++	Bit64u perf = p[0].key == 9 ? p[0].value : p[1].key == 5 ? p[1].value : 0;
++	rv_misaligned_fast = (perf & 7) == 3;	// RISCV_HWPROBE_MISALIGNED_FAST
++#endif
++}
++
++#if C_FPU
++#include "fpu.h"
++extern FPU_rec fpu;
++#endif
++#include "vga.h"
++
++// register that holds function return values
++#define FC_RETOP HOST_A0
++
++// register used for address calculations, preserved across function calls
++#define FC_ADDR HOST_S1
++
++// register that points to Segs[]
++#define FC_SEGS_ADDR HOST_S2
++// register that points to cpu_regs[]
++#define FC_REGS_ADDR HOST_S3
++
++// register that holds the first parameter
++#define FC_OP1 RegParams[0]
++
++// register that holds the second parameter
++#define FC_OP2 RegParams[1]
++
++// special register that holds the third parameter for _R3 calls (byte accessible)
++#define FC_OP3 RegParams[2]
++
++// register that holds byte-accessible temporary values
++#define FC_TMP_BA1 FC_OP2
++
++// register that holds byte-accessible temporary values
++#define FC_TMP_BA2 FC_OP1
++
++// temporary register for LEA
++#define TEMP_REG_DRC HOST_A7
++
++#define LFLAGS_REG HOST_S0
++#define BLOCK_REG HOST_S4
++#define FPU_REG HOST_S5
++#define DYNREC_REG HOST_S6
++#define CACHE_REG HOST_S7
++#define BLOCKS_REG HOST_S8
++#define TLBR_REG HOST_S9
++#define TLBW_REG HOST_S10
++#define CARRY_REG HOST_S11
++
++// inline accesses to memory with a direct host pointer in the TLB
++#if defined(USE_FULL_TLB)
++#define DRC_USE_INLINE_MEMORY
++#define DRC_USE_INLINE_STACK
++#endif
++// inline evaluation of branch conditions from the lazy flags
++#define DRC_USE_INLINE_FLAGS
++// inline evaluation of the carry into ADC/SBB
++#define DRC_USE_INLINE_CARRY
++// direct continuation at the last target of computed control transfers
++#define DRC_USE_INDIRECT_LINK
++// flag-setting ALU operations inline
++#define DRC_USE_INLINE_FLAGS_OPS
++// FPU arithmetic, stack and loads/stores on fpu.regs inline
++#if C_FPU
++#define DRC_USE_INLINE_FPU_ARITH
++#define DRC_USE_INLINE_FPU
++#endif
++
++// major opcodes and function fields (RISC-V unprivileged ISA)
++enum {
++	OPC_LOAD=0x03, OPC_LOAD_FP=0x07, OPC_OP_IMM=0x13, OPC_AUIPC=0x17, OPC_OP_IMM_32=0x1b,
++	OPC_STORE=0x23, OPC_STORE_FP=0x27, OPC_OP=0x33, OPC_LUI=0x37, OPC_OP_32=0x3b,
++	OPC_OP_FP=0x53, OPC_BRANCH=0x63, OPC_JALR=0x67, OPC_JAL=0x6f
++};
++enum { F3_LB=0, F3_LH=1, F3_LW=2, F3_LD=3, F3_LBU=4, F3_LHU=5, F3_LWU=6 };
++enum { F3_SB=0, F3_SH=1, F3_SW=2, F3_SD=3 };
++enum { F3_ADD=0, F3_SLL=1, F3_SLT=2, F3_SLTU=3, F3_XOR=4, F3_SRL=5, F3_OR=6, F3_AND=7 };
++enum { F3_BEQ=0, F3_BNE=1, F3_BLT=4, F3_BGE=5, F3_BLTU=6, F3_BGEU=7 };
++
++#define RV_R(opc,f3,f7,rd,rs1,rs2) (Bit32u)(((f7)<<25)|((rs2)<<20)|((rs1)<<15)|((f3)<<12)|((rd)<<7)|(opc))
++#define RV_I(opc,f3,rd,rs1,imm)    (Bit32u)((((Bit32u)(imm)&0xfff)<<20)|((rs1)<<15)|((f3)<<12)|((rd)<<7)|(opc))
++#define RV_S(opc,f3,rs1,rs2,imm)   (Bit32u)(((((Bit32u)(imm)>>5)&0x7f)<<25)|((rs2)<<20)|((rs1)<<15)|((f3)<<12)|(((Bit32u)(imm)&0x1f)<<7)|(opc))
++#define RV_U(opc,rd,imm20)         (Bit32u)((((Bit32u)(imm20)&0xfffff)<<12)|((rd)<<7)|(opc))
++#define RV_B(f3,rs1,rs2,off)       (Bit32u)(((((Bit32u)(off)>>12)&1)<<31)|((((Bit32u)(off)>>5)&0x3f)<<25)|((rs2)<<20)|((rs1)<<15)| \
++	((f3)<<12)|((((Bit32u)(off)>>1)&0xf)<<8)|((((Bit32u)(off)>>11)&1)<<7)|OPC_BRANCH)
++#define RV_J(rd,off)               (Bit32u)(((((Bit32u)(off)>>20)&1)<<31)|((((Bit32u)(off)>>1)&0x3ff)<<21)| \
++	((((Bit32u)(off)>>11)&1)<<20)|((((Bit32u)(off)>>12)&0xff)<<12)|((rd)<<7)|OPC_JAL)
++
++#define ADDI(rd,rs,imm)   RV_I(OPC_OP_IMM,F3_ADD,rd,rs,imm)
++#define ADDIW(rd,rs,imm)  RV_I(OPC_OP_IMM_32,F3_ADD,rd,rs,imm)
++#define ANDI(rd,rs,imm)   RV_I(OPC_OP_IMM,F3_AND,rd,rs,imm)
++#define XORI(rd,rs,imm)   RV_I(OPC_OP_IMM,F3_XOR,rd,rs,imm)
++#define SLTIU(rd,rs,imm)  RV_I(OPC_OP_IMM,F3_SLTU,rd,rs,imm)
++#define SLLI(rd,rs,sh)    RV_I(OPC_OP_IMM,F3_SLL,rd,rs,(sh)&63)
++#define SRLI(rd,rs,sh)    RV_I(OPC_OP_IMM,F3_SRL,rd,rs,(sh)&63)
++#define SLLIW(rd,rs,sh)   RV_I(OPC_OP_IMM_32,F3_SLL,rd,rs,(sh)&31)
++#define SRLIW(rd,rs,sh)   RV_I(OPC_OP_IMM_32,F3_SRL,rd,rs,(sh)&31)
++#define SEXT_W(rd,rs)     ADDIW(rd,rs,0)
++#define SEXT_B(rd,rs)     (Bit32u)(0x60401013|((rs)<<15)|((rd)<<7))
++#define SEXT_H(rd,rs)     (Bit32u)(0x60501013|((rs)<<15)|((rd)<<7))
++#define ZEXT_H(rd,rs)     (Bit32u)(0x0800403b|((rs)<<15)|((rd)<<7))
++#define ADD(rd,a,b)       RV_R(OPC_OP,F3_ADD,0x00,rd,a,b)
++#define SUB(rd,a,b)       RV_R(OPC_OP,F3_ADD,0x20,rd,a,b)
++#define AND(rd,a,b)       RV_R(OPC_OP,F3_AND,0x00,rd,a,b)
++#define OR(rd,a,b)        RV_R(OPC_OP,F3_OR,0x00,rd,a,b)
++#define XOR(rd,a,b)       RV_R(OPC_OP,F3_XOR,0x00,rd,a,b)
++#define SLT(rd,a,b)       RV_R(OPC_OP,F3_SLT,0x00,rd,a,b)
++#define SLTU(rd,a,b)      RV_R(OPC_OP,F3_SLTU,0x00,rd,a,b)
++#define ADDW(rd,a,b)      RV_R(OPC_OP_32,F3_ADD,0x00,rd,a,b)
++#define SUBW(rd,a,b)      RV_R(OPC_OP_32,F3_ADD,0x20,rd,a,b)
++#define SLLW(rd,a,b)      RV_R(OPC_OP_32,F3_SLL,0x00,rd,a,b)
++#define SRLW(rd,a,b)      RV_R(OPC_OP_32,F3_SRL,0x00,rd,a,b)
++#define SRAW(rd,a,b)      RV_R(OPC_OP_32,F3_SRL,0x20,rd,a,b)
++#define ROLW(rd,a,b)      RV_R(OPC_OP_32,F3_SLL,0x30,rd,a,b)
++#define RORW(rd,a,b)      RV_R(OPC_OP_32,F3_SRL,0x30,rd,a,b)
++#define ADD_UW(rd,a,b)    RV_R(OPC_OP_32,F3_ADD,0x04,rd,a,b)	// b + zext32(a)
++#define SH2ADD(rd,a,b)    RV_R(OPC_OP,4,0x10,rd,a,b)		// (a<<2) + b
++#define SH3ADD(rd,a,b)    RV_R(OPC_OP,6,0x10,rd,a,b)		// (a<<3) + b
++#define LOAD(f3,rd,rs,imm)  RV_I(OPC_LOAD,f3,rd,rs,imm)
++#define STORE(f3,rs2,rs1,imm) RV_S(OPC_STORE,f3,rs1,rs2,imm)
++#define LUI(rd,imm20)     RV_U(OPC_LUI,rd,imm20)
++#define AUIPC(rd,imm20)   RV_U(OPC_AUIPC,rd,imm20)
++#define JALR(rd,rs,imm)   RV_I(OPC_JALR,0,rd,rs,imm)
++#define NOP               ADDI(HOST_ZERO,HOST_ZERO,0)
++
++static INLINE void rv(Bit32u op) { cache_addd(op); }
++
++// length of a patchable function call stanza in instructions, see gen_fill_function_ptr
++// with the code cache in auipc range of the executable 6 suffice, set by cache_alloc_code
++static Bitu call_stanza = 8;
++
++static INLINE bool simm12(Bit64s v) { return v >= -2048 && v < 2048; }
++static INLINE bool sfits(Bit64s v, int bits) { return v >= -(1LL<<(bits-1)) && v < (1LL<<(bits-1)); }
++
++// split v into a sign-extended upper 20bit (lui/auipc) and lower 12bit part
++static INLINE bool split_hi_lo(Bit64s v,Bit32s &hi,Bit32s &lo) {
++	if (!sfits(v + 0x800, 32)) return false;
++	lo = (Bit32s)(v << 52 >> 52);
++	hi = (Bit32s)((v - lo) >> 12);
++	return true;
++}
++
++// move a sign-extended 32bit constant into dest_reg
++static void gen_mov_imm32(HostReg dest_reg,Bit32u imm) {
++	Bit32s v = (Bit32s)imm;
++	if (simm12(v)) {
++		rv(ADDI(dest_reg, HOST_ZERO, v));
++		return;
++	}
++	Bit32s lo = (Bit32s)((Bit64s)v << 52 >> 52);
++	rv(LUI(dest_reg, (Bit32u)(((Bit64s)v - lo) >> 12)));
++	if (lo) rv(ADDIW(dest_reg, dest_reg, lo));
++}
++
++// move a 64bit constant into dest_reg, pc relative if in range
++static void gen_mov_imm64(HostReg dest_reg,Bit64u imm,bool pcrel=true) {
++	Bit64s v = (Bit64s)imm;
++	if ((Bit32s)v == v) {
++		gen_mov_imm32(dest_reg, (Bit32u)v);
++		return;
++	}
++	Bit32s hi, lo;
++	if (pcrel && split_hi_lo(v - (Bit64s)cache.pos, hi, lo)) {
++		rv(AUIPC(dest_reg, hi));
++		if (lo) rv(ADDI(dest_reg, dest_reg, lo));
++		return;
++	}
++	// upper part, shifted left, then the sign-extended low 12bit added
++	Bit64s low = v << 52 >> 52;
++	Bit64s high = (v - low) >> 12;
++	int shift = 12;
++	while (!(high & 1)) {
++		high >>= 1;
++		shift++;
++	}
++	gen_mov_imm64(dest_reg, (Bit64u)high, false);
++	rv(SLLI(dest_reg, dest_reg, shift));
++	if (low) rv(ADDI(dest_reg, dest_reg, low));
++}
++
++DRC_PTR_SIZE_IM block_ptr;
++
++// memory operand base+disp
++struct RvAddr {
++	HostReg base;
++	Bit32s disp;
++};
++
++static INLINE bool gen_addr_base(RvAddr &a,Bit64s addr,Bit64s base_addr,HostReg base) {
++	Bit64s off = addr - base_addr;
++	if (!simm12(off)) return false;
++	a.base = base;
++	a.disp = (Bit32s)off;
++	return true;
++}
++
++// generate the address of ptr, tmp may be used to hold (parts of) it
++static void gen_addr(RvAddr &a,void* ptr,HostReg tmp) {
++	Bit64s addr = (Bit64s)ptr;
++	if (gen_addr_base(a, addr, (Bit64s)&cpu_regs, FC_REGS_ADDR)) return;
++	if (gen_addr_base(a, addr, (Bit64s)&Segs, FC_SEGS_ADDR)) return;
++	if (gen_addr_base(a, addr, (Bit64s)&lflags, LFLAGS_REG)) return;
++	if (block_ptr && gen_addr_base(a, addr, (Bit64s)block_ptr, BLOCK_REG)) return;
++#if C_FPU
++	if (gen_addr_base(a, addr, (Bit64s)&fpu, FPU_REG)) return;
++#endif
++	if (gen_addr_base(a, addr, (Bit64s)&core_dynrec, DYNREC_REG)) return;
++	if (gen_addr_base(a, addr, (Bit64s)&cache, CACHE_REG)) return;
++#if defined(DRC_USE_INLINE_MEMORY)
++	if (gen_addr_base(a, addr, (Bit64s)&paging.tlb.read, TLBR_REG)) return;
++#endif
++	Bit32s hi, lo;
++	if (split_hi_lo(addr - (Bit64s)cache.pos, hi, lo)) {
++		rv(AUIPC(tmp, hi));
++		a.base = tmp;
++		a.disp = lo;
++		return;
++	}
++	gen_mov_imm64(tmp, (Bit64u)addr, false);
++	a.base = tmp;
++	a.disp = 0;
++}
++
++static void gen_load(Bit32u f3,HostReg rd,const RvAddr &a) {
++	rv(LOAD(f3, rd, a.base, a.disp));
++}
++
++static void gen_store(Bit32u f3,HostReg rs,const RvAddr &a) {
++	rv(STORE(f3, rs, a.base, a.disp));
++}
++
++// load an unaligned little-endian value bytewise
++// dest_reg must not be HOST_T0 or HOST_T2
++static void gen_load_bytes(HostReg dest_reg,void* data,Bitu bytes) {
++	gen_mov_imm64(HOST_T2, (Bit64u)data);
++	rv(LOAD(F3_LBU, dest_reg, HOST_T2, bytes-1));
++	for (Bitu i = bytes-1; i-- > 0;) {
++		rv(LOAD(F3_LBU, HOST_T0, HOST_T2, i));
++		rv(SLLI(dest_reg, dest_reg, 8));
++		rv(OR(dest_reg, dest_reg, HOST_T0));
++	}
++	if (bytes == 4) rv(SEXT_W(dest_reg, dest_reg));
++}
++
++// move a full register from reg_src to reg_dst
++// sign-extend the lower 32bit, as required for passing values to C functions
++static void gen_mov_regs(HostReg reg_dst,HostReg reg_src) {
++	rv(SEXT_W(reg_dst, reg_src));
++}
++
++// move a 16bit constant value into dest_reg
++// the upper 16bit of the destination register may be destroyed
++static void gen_mov_word_to_reg_imm(HostReg dest_reg,Bit16u imm) {
++	gen_mov_imm32(dest_reg, imm);
++}
++
++// move a 32bit constant value into dest_reg
++static void gen_mov_dword_to_reg_imm(HostReg dest_reg,Bit32u imm) {
++	gen_mov_imm32(dest_reg, imm);
++}
++
++// move a 32bit (dword==true) or 16bit (dword==false) value from memory into dest_reg
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_word_to_reg(HostReg dest_reg,void* data,bool dword) {
++	if (!rv_misaligned_fast && ((Bit64u)data & (dword ? 3 : 1))) {
++		gen_load_bytes(dest_reg, data, dword ? 4 : 2);
++		return;
++	}
++	RvAddr a;
++	gen_addr(a, data, HOST_T0);
++	gen_load(dword ? F3_LW : F3_LHU, dest_reg, a);
++}
++
++// move an 8bit constant value into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function does not use FC_OP1/FC_OP2 as dest_reg as these
++// registers might not be directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low_imm(HostReg dest_reg,Bit8u imm) {
++	gen_mov_imm32(dest_reg, imm);
++}
++
++// move an 8bit constant value into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function can use FC_OP1/FC_OP2 as dest_reg which are
++// not directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low_imm_canuseword(HostReg dest_reg,Bit8u imm) {
++	gen_mov_imm32(dest_reg, imm);
++}
++
++// move 32bit (dword==true) or 16bit (dword==false) of a register into memory
++static void gen_mov_word_from_reg(HostReg src_reg,void* dest,bool dword) {
++	__ASSERT(!((Bit64u)dest & (dword ? 3 : 1)), "riscv64: unaligned store to %p\n", dest);
++	RvAddr a;
++	gen_addr(a, dest, HOST_T0);
++	gen_store(dword ? F3_SW : F3_SH, src_reg, a);
++}
++
++// move an 8bit value from memory into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function does not use FC_OP1/FC_OP2 as dest_reg as these
++// registers might not be directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low(HostReg dest_reg,void* data) {
++	RvAddr a;
++	gen_addr(a, data, HOST_T0);
++	gen_load(F3_LBU, dest_reg, a);
++}
++
++// move an 8bit value from memory into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function can use FC_OP1/FC_OP2 as dest_reg which are
++// not directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low_canuseword(HostReg dest_reg,void* data) {
++	gen_mov_byte_to_reg_low(dest_reg, data);
++}
++
++// move the lowest 8bit of a register into memory
++static void gen_mov_byte_from_reg_low(HostReg src_reg,void* dest) {
++	RvAddr a;
++	gen_addr(a, dest, HOST_T0);
++	gen_store(F3_SB, src_reg, a);
++}
++
++// convert an 8bit word to a 32bit dword
++// the register is zero-extended (sign==false) or sign-extended (sign==true)
++static void gen_extend_byte(bool sign,HostReg reg) {
++	rv(sign ? SEXT_B(reg, reg) : ANDI(reg, reg, 0xff));
++}
++
++// convert a 16bit word to a 32bit dword
++// the register is zero-extended (sign==false) or sign-extended (sign==true)
++static void gen_extend_word(bool sign,HostReg reg) {
++	rv(sign ? SEXT_H(reg, reg) : ZEXT_H(reg, reg));
++}
++
++// add a 32bit value from memory to a full register
++static void gen_add(HostReg reg,void* op) {
++	gen_mov_word_to_reg(HOST_T2, op, true);
++	rv(ADDW(reg, reg, HOST_T2));
++}
++
++static void gen_add_imm_tmp(HostReg reg,Bit32u imm,HostReg tmp) {
++	Bit32s v = (Bit32s)imm;
++	if (!v) return;
++	if (simm12(v)) {
++		rv(ADDIW(reg, reg, v));
++		return;
++	}
++	gen_mov_imm32(tmp, imm);
++	rv(ADDW(reg, reg, tmp));
++}
++
++// add a 32bit constant value to a full register
++static void gen_add_imm(HostReg reg,Bit32u imm) {
++	gen_add_imm_tmp(reg, imm, HOST_T0);
++}
++
++// and a 32bit constant value with a full register
++static void gen_and_imm(HostReg reg,Bit32u imm) {
++	Bit32s v = (Bit32s)imm;
++	if (simm12(v)) {
++		rv(ANDI(reg, reg, v));
++		return;
++	}
++	if (imm == 0xffff) {
++		rv(ZEXT_H(reg, reg));
++		return;
++	}
++	gen_mov_imm32(HOST_T0, imm);
++	rv(AND(reg, reg, HOST_T0));
++}
++
++// move a 32bit constant value into memory
++static void gen_mov_direct_dword(void* dest,Bit32u imm) {
++	gen_mov_imm32(HOST_T2, imm);
++	gen_mov_word_from_reg(HOST_T2, dest, true);
++}
++
++// move an address into memory (assumes address != NULL)
++static void INLINE gen_mov_direct_ptr(void* dest,DRC_PTR_SIZE_IM imm) {
++	block_ptr = 0;
++	// blocks are allocated from cache_blocks, address them relative to it
++	Bit64s off = (Bit64s)imm - (Bit64s)cache_blocks;
++	if (simm12(off)) rv(ADDI(BLOCK_REG, BLOCKS_REG, off));
++	else if ((Bit32s)off == off) {
++		gen_mov_imm32(BLOCK_REG, (Bit32u)off);
++		rv(ADD(BLOCK_REG, BLOCK_REG, BLOCKS_REG));
++	} else gen_mov_imm64(BLOCK_REG, imm);
++	// this will be used to look-up the linked blocks
++	block_ptr = imm;
++	RvAddr a;
++	gen_addr(a, dest, HOST_T0);
++	gen_store(F3_SD, BLOCK_REG, a);
++}
++
++// add a 32bit (dword==true) or 16bit (dword==false) constant value to a 32bit memory value
++static void gen_add_direct_word(void* dest,Bit32u imm,bool dword) {
++	if (!dword) imm = (Bit32u)(Bit32s)(Bit16s)imm;
++	if (!imm) return;
++	RvAddr a;
++	gen_addr(a, dest, HOST_T0);
++	gen_load(dword ? F3_LW : F3_LHU, HOST_T2, a);
++	gen_add_imm_tmp(HOST_T2, imm, HOST_T1);
++	gen_store(dword ? F3_SW : F3_SH, HOST_T2, a);
++}
++
++// subtract a 32bit (dword==true) or 16bit (dword==false) constant value from a 32-bit memory value
++static void gen_sub_direct_word(void* dest,Bit32u imm,bool dword) {
++	gen_add_direct_word(dest, -(Bit32s)imm, dword);
++}
++
++// effective address calculation, destination is dest_reg
++// scale_reg is scaled by scale (scale_reg*(2^scale)) and
++// added to dest_reg, then the immediate value is added
++static INLINE void gen_lea(HostReg dest_reg,HostReg scale_reg,Bitu scale,Bits imm) {
++	switch (scale) {
++		case 0: rv(ADDW(dest_reg, dest_reg, scale_reg)); break;
++		case 1: rv(RV_R(OPC_OP, 2, 0x10, dest_reg, scale_reg, dest_reg)); break;	// sh1add
++		case 2: rv(SH2ADD(dest_reg, scale_reg, dest_reg)); break;
++		default: rv(SH3ADD(dest_reg, scale_reg, dest_reg)); break;
++	}
++	if (scale && !(Bit32s)imm) rv(SEXT_W(dest_reg, dest_reg));
++	gen_add_imm(dest_reg, (Bit32u)imm);
++}
++
++// effective address calculation, destination is dest_reg
++// dest_reg is scaled by scale (dest_reg*(2^scale)),
++// then the immediate value is added
++static INLINE void gen_lea(HostReg dest_reg,Bitu scale,Bits imm) {
++	if (scale) rv(SLLIW(dest_reg, dest_reg, scale));
++	gen_add_imm(dest_reg, (Bit32u)imm);
++}
++
++// pad a call stanza from op to end, jumping over more than one unused slot
++static void gen_stanza_pad(Bit32u* op,Bit32u* end) {
++	if (end - op > 1) {
++		*op = RV_J(HOST_ZERO, (Bit64s)end - (Bit64s)op);
++		op++;
++	}
++	while (op < end) *op++ = NOP;
++}
++
++// write a function call to pos, padded to pad instructions if non-zero
++static Bit32u* do_gen_call(void *func,Bit32u *pos,Bitu pad) {
++	Bit8u* save_pos = cache.pos;
++	Bit64s f = (Bit64s)func;
++	Bit32s hi, lo;
++
++	cache.pos = (Bit8u*)pos;
++	if (split_hi_lo(f - (Bit64s)pos, hi, lo)) {
++		rv(AUIPC(HOST_RA, hi));
++		rv(JALR(HOST_RA, HOST_RA, lo));
++	} else if (split_hi_lo(f - (Bit64s)&cpu_regs, hi, lo)) {
++		rv(LUI(HOST_T0, hi));
++		rv(ADDI(HOST_T0, HOST_T0, lo));
++		rv(ADD(HOST_T0, HOST_T0, FC_REGS_ADDR));
++		rv(JALR(HOST_RA, HOST_T0, 0));
++	} else {
++		gen_mov_imm64(HOST_T0, (Bit64u)f, false);
++		rv(JALR(HOST_RA, HOST_T0, 0));
++	}
++	if (pad) {
++		__ASSERT(cache.pos <= (Bit8u*)(pos + pad), "riscv64: call stanza overflow\n");
++		gen_stanza_pad((Bit32u*)cache.pos, pos + pad);
++		cache.pos = (Bit8u*)(pos + pad);
++	}
++	Bit32u* end = (Bit32u*)cache.pos;
++	cache.pos = save_pos;
++	return end;
++}
++
++// generate a call to a parameterless function
++static void INLINE gen_call_function_raw(void * func,bool fastcall=true) {
++	// only calls that may be replaced later need the padded stanza
++	Bitu pad = drc_next_call_patchable ? call_stanza : 0;
++	drc_next_call_patchable = false;
++	cache.pos = (Bit8u*)do_gen_call(func, (Bit32u*)cache.pos, pad);
++}
++
++// generate a call to a function with paramcount parameters
++// note: the parameters are loaded in the architecture specific way
++// using the gen_load_param_ functions below
++static Bit64u INLINE gen_call_function_setup(void * func,Bitu paramcount,bool fastcall=false) {
++	Bit64u proc_addr = (Bit64u)cache.pos;
++	// fastcall marks calls whose address is passed to InvalidateFlagsPartially
++	if (fastcall) drc_next_call_patchable = true;
++	gen_call_function_raw(func, fastcall);
++	return proc_addr;
++}
++
++// load an immediate value as param'th function parameter
++// these are 32-bit (see risc_x64.h)
++static void INLINE gen_load_param_imm(Bitu imm,Bitu param) {
++	gen_mov_imm32(RegParams[param], (Bit32u)imm);
++}
++
++// load an address as param'th function parameter
++static void INLINE gen_load_param_addr(Bitu addr,Bitu param) {
++	gen_mov_imm64(RegParams[param], addr);
++}
++
++// load a host-register as param'th function parameter
++static void INLINE gen_load_param_reg(Bitu reg,Bitu param) {
++	gen_mov_regs(RegParams[param], (HostReg)reg);
++}
++
++// load a value from memory as param'th function parameter
++static void INLINE gen_load_param_mem(Bitu mem,Bitu param) {
++	gen_mov_word_to_reg(RegParams[param], (void*)mem, true);
++}
++
++// jump to an address pointed at by ptr, offset is in imm
++static void gen_jmp_ptr(void * ptr,Bits imm=0) {
++	RvAddr a;
++	gen_addr(a, ptr, HOST_T0);
++	gen_load(F3_LD, HOST_T2, a);
++	if (!simm12(imm)) {
++		gen_mov_imm32(HOST_T0, (Bit32u)imm);
++		rv(ADD(HOST_T2, HOST_T2, HOST_T0));
++		imm = 0;
++	}
++	rv(LOAD(F3_LD, HOST_T2, HOST_T2, imm));
++	rv(JALR(HOST_ZERO, HOST_T2, 0));
++}
++
++// unconditional jump, the destination is set by gen_fill_jump() later
++static Bit64u gen_create_jump(void) {
++	Bit64u pos = (Bit64u)cache.pos;
++	rv(RV_J(HOST_ZERO, 0));
++	return pos;
++}
++
++// fill a jal or conditional branch at data with the distance to to
++static void gen_fill_jump_to(Bit64u data,Bit8u* to) {
++	Bit64s disp = (Bit64s)to - (Bit64s)data;
++	Bit32u* op = (Bit32u*)data;
++	if ((*op & 0x7f) == OPC_BRANCH) {
++		__ASSERT(sfits(disp, 13), "riscv64: branch out of range %ld\n", (long)disp);
++		*op = RV_B((*op >> 12) & 7, (*op >> 15) & 31, (*op >> 20) & 31, disp);
++		return;
++	}
++	__ASSERT(sfits(disp, 21), "riscv64: jump out of range %ld\n", (long)disp);
++	*op = RV_J((*op >> 7) & 31, disp);
++}
++
++static void gen_fill_jump(Bit64u data) {
++	gen_fill_jump_to(data, cache.pos);
++}
++
++// jump to the block in the computed target table if its linear address
++// matches the sign-extended one in reg, otherwise continue
++static void gen_ind_jump(HostReg reg) {
++	RvAddr a;
++	rv(ANDI(HOST_T1, reg, DYN_IND_SIZE-1));
++	gen_addr(a, &dyn_ind.ip, HOST_T0);
++	gen_load(F3_LD, HOST_T2, a);
++	rv(SH2ADD(HOST_T2, HOST_T1, HOST_T2));
++	rv(LOAD(F3_LW, HOST_T2, HOST_T2, 0));
++	Bit64u miss = (Bit64u)cache.pos;
++	rv(RV_B(F3_BNE, HOST_T2, reg, 0));
++	gen_addr(a, &dyn_ind.code, HOST_T0);
++	gen_load(F3_LD, HOST_T2, a);
++	rv(SH3ADD(HOST_T2, HOST_T1, HOST_T2));
++	rv(LOAD(F3_LD, HOST_T2, HOST_T2, 0));
++	rv(JALR(HOST_ZERO, HOST_T2, 0));
++	gen_fill_jump(miss);
++}
++
++#if defined(DRC_USE_INLINE_MEMORY)
++// access memory with a direct host pointer in the TLB inline; unaligned (or
++// with fast misaligned hardware page crossing) and handler accesses branch to
++// the generic code following, returns the jump over it for gen_fill_jump();
++// tail (if not 0) follows a fast access
++static Bit64u gen_mem_fast(HostReg reg_addr,HostReg reg,Bitu size,bool write,Bit32u tail=0) {
++	rv(SRLIW(HOST_T1, reg_addr, 12));
++	Bit64u unaligned = 0;
++	if (size > 1) {
++		if (rv_misaligned_fast) {
++			rv(ADDIW(HOST_T0, reg_addr, size - 1));
++			rv(SRLIW(HOST_T0, HOST_T0, 12));
++			unaligned = (Bit64u)cache.pos;
++			rv(RV_B(F3_BNE, HOST_T0, HOST_T1, 0));
++		} else {
++			rv(ANDI(HOST_T0, reg_addr, size - 1));
++			unaligned = (Bit64u)cache.pos;
++			rv(RV_B(F3_BNE, HOST_T0, HOST_ZERO, 0));
++		}
++	}
++	rv(SH3ADD(HOST_T1, HOST_T1, write ? TLBW_REG : TLBR_REG));
++	rv(LOAD(F3_LD, HOST_T1, HOST_T1, 0));
++	Bit64u nohost = (Bit64u)cache.pos;
++	rv(RV_B(F3_BEQ, HOST_T1, HOST_ZERO, 0));
++	rv(ADD_UW(HOST_T1, reg_addr, HOST_T1));
++	switch (size) {
++		case 1: rv(write ? STORE(F3_SB, reg, HOST_T1, 0) : LOAD(F3_LBU, reg, HOST_T1, 0)); break;
++		case 2: rv(write ? STORE(F3_SH, reg, HOST_T1, 0) : LOAD(F3_LHU, reg, HOST_T1, 0)); break;
++		default: rv(write ? STORE(F3_SW, reg, HOST_T1, 0) : LOAD(F3_LW, reg, HOST_T1, 0)); break;
++	}
++	if (tail) rv(tail);
++	Bit64u done = gen_create_jump();
++	if (unaligned) gen_fill_jump(unaligned);
++	gen_fill_jump(nohost);
++	if (write && !tail && (size == 1 || size == 2)) {
++		// unchained VGA plane write of unmodified data as direct store to
++		// vga_direct.base[ofs*4], for words both offsets in the window
++		RvAddr a, b;
++		gen_addr(a, &vga_direct.start, HOST_T0);
++		gen_load(F3_LW, HOST_T2, a);
++		rv(SUBW(HOST_T1, reg_addr, HOST_T2));
++		if (size == 2) rv(ADDIW(HOST_T1, HOST_T1, 1));
++		b = a;
++		b.disp += offsetof(VGA_DirectWrite, size);
++		if (!simm12(b.disp)) gen_addr(b, &vga_direct.size, HOST_T0);
++		gen_load(F3_LWU, HOST_T2, b);
++		rv(ADD_UW(HOST_T1, HOST_T1, HOST_ZERO));	// zext.w
++		Bit64u novga = (Bit64u)cache.pos;
++		rv(RV_B(F3_BGEU, HOST_T1, HOST_T2, 0));
++		b = a;
++		b.disp += offsetof(VGA_DirectWrite, base);
++		if (!simm12(b.disp)) gen_addr(b, &vga_direct.base, HOST_T0);
++		gen_load(F3_LD, HOST_T2, b);
++		rv(SH2ADD(HOST_T1, HOST_T1, HOST_T2));
++		if (size == 1) rv(STORE(F3_SB, reg, HOST_T1, 0));
++		else {
++			rv(STORE(F3_SB, reg, HOST_T1, -4));
++			rv(SRLIW(HOST_T2, reg, 8));
++			rv(STORE(F3_SB, HOST_T2, HOST_T1, 0));
++		}
++		rv(RV_J(HOST_ZERO, (Bit64s)done - (Bit64s)cache.pos));	// to the jump over the generic code
++		gen_fill_jump(novga);
++	}
++	return done;
++}
++
++// inline push of FC_OP1 or pop into FC_RETOP, using the parameter registers
++// FC_OP2 to RegParams[5]; the generic call follows, returns the jump over it
++static Bit64u gen_stack_fast(Bitu size,bool push) {
++	HostReg esp = RegParams[1], mask = RegParams[2], ofs = RegParams[3];
++	HostReg new_esp = RegParams[4], addr = RegParams[5];
++	gen_mov_word_to_reg(esp, &reg_esp, true);
++	// cpu.stack.mask is a Bitu, use its lower 32bit
++	gen_mov_word_to_reg(mask, &cpu.stack.mask, true);
++	gen_mov_word_to_reg(addr, &Segs.phys[ss], true);
++	// new_esp = (esp & notmask) | ((esp -/+ size) & mask)
++	rv(ADDIW(new_esp, esp, push ? -(Bit32s)size : (Bit32s)size));
++	rv(AND(new_esp, new_esp, mask));
++	rv(AND(ofs, esp, mask));
++	rv(SUBW(esp, esp, ofs));
++	rv(OR(esp, esp, new_esp));
++	rv(ADDW(addr, addr, push ? new_esp : ofs));
++	RvAddr a;
++	gen_addr(a, &reg_esp, HOST_T0);
++	__ASSERT(a.base != HOST_T0, "riscv64: reg_esp not base relative\n");
++	return gen_mem_fast(addr, push ? FC_OP1 : FC_RETOP, size, push, STORE(F3_SW, esp, a.base, a.disp));
++}
++#endif
++
++// 32bit operation dest_reg = reg_a op reg_b, sign-extended
++static void gen_alu_op(DrcAluOp op,HostReg dest_reg,HostReg reg_a,HostReg reg_b) {
++	switch (op) {
++		case DRC_ALU_ADD: rv(ADDW(dest_reg, reg_a, reg_b)); break;
++		case DRC_ALU_SUB: rv(SUBW(dest_reg, reg_a, reg_b)); break;
++		case DRC_ALU_AND: rv(AND(dest_reg, reg_a, reg_b)); break;
++		case DRC_ALU_OR: rv(OR(dest_reg, reg_a, reg_b)); break;
++		default: rv(XOR(dest_reg, reg_a, reg_b)); break;
++	}
++}
++
++// shift of src by count (1-31) into dest, sign-extended
++static void gen_shift_op(DrcShiftOp op,HostReg dest_reg,HostReg src_reg,HostReg count,Bitu size) {
++	switch (op) {
++		case DRC_SHIFT_SHL:
++			rv(SLLW(dest_reg, src_reg, count));
++			break;
++		case DRC_SHIFT_SHR:
++			if (size < 4) {
++				rv(size == 1 ? ANDI(dest_reg, src_reg, 0xff) : ZEXT_H(dest_reg, src_reg));
++				src_reg = dest_reg;
++			}
++			rv(SRLW(dest_reg, src_reg, count));
++			break;
++		default:
++			rv(SRAW(dest_reg, src_reg, count));
++			break;
++	}
++}
++
++static void gen_canonical_dword(HostReg reg) {
++	rv(SEXT_W(reg, reg));
++}
++
++// branch if count is zero, with dest = src on that path
++static Bit64u gen_branch_zero_keep(HostReg count,HostReg dest_reg,HostReg src_reg) {
++	rv(SEXT_W(dest_reg, src_reg));
++	Bit64u pos = (Bit64u)cache.pos;
++	rv(RV_B(F3_BEQ, count, HOST_ZERO, 0));
++	return pos;
++}
++
++// jump from from over code to to, used once code became unneeded
++static void gen_fill_skip(Bit8u * from,Bit8u * to) {
++	*(Bit32u*)from = RV_J(HOST_ZERO, (Bit64s)to - (Bit64s)from);
++}
++
++// pad code started at start to a call stanza, false if it does not fit
++static bool gen_close_call_stanza(Bit8u * start) {
++	Bit8u * end = start + call_stanza * 4;
++	if (cache.pos > end) return false;
++	gen_stanza_pad((Bit32u*)cache.pos, (Bit32u*)end);
++	cache.pos = end;
++	return true;
++}
++
++#if defined(DRC_USE_INLINE_FPU)
++#define FPU_REGS_OFS ((Bit8u*)&fpu.regs[0] - (Bit8u*)&fpu)
++#define FPU_TAGS_OFS ((Bit8u*)&fpu.tags[0] - (Bit8u*)&fpu)
++// double precision operations on ft0/ft1 (f0/f1), dynamic rounding
++#define FP_R(f7,rd,rs1,rs2)  RV_R(OPC_OP_FP,7,f7,rd,rs1,rs2)
++#define FLD(fd,rs,imm)       RV_I(OPC_LOAD_FP,3,fd,rs,imm)
++#define FSD(fs,rs,imm)       RV_S(OPC_STORE_FP,3,rs,fs,imm)
++
++// dest = &fpu.regs[idx] - FPU_REGS_OFS (tag: &fpu.tags[idx] - FPU_TAGS_OFS)
++static void gen_fpu_slot(HostReg dest,HostReg idx,bool tag) {
++	__ASSERT(sizeof(fpu.regs[0]) == 8 && sizeof(fpu.tags[0]) == 4, "riscv64: fpu layout\n");
++	rv(tag ? SH2ADD(dest, idx, FPU_REG) : SH3ADD(dest, idx, FPU_REG));
++}
++
++static void gen_fpu_set_tag(HostReg idx,Bitu tag) {
++	gen_fpu_slot(HOST_T0, idx, true);
++	if (tag) rv(ADDI(HOST_T1, HOST_ZERO, tag));
++	rv(STORE(F3_SW, tag ? HOST_T1 : HOST_ZERO, HOST_T0, FPU_TAGS_OFS));
++}
++
++// fpu.regs[dst] = fpu.regs[src] with its tag
++static void gen_fpu_copy(HostReg dst,HostReg src) {
++	gen_fpu_slot(HOST_T0, src, false);
++	gen_fpu_slot(HOST_T1, src, true);
++	rv(LOAD(F3_LD, HOST_T2, HOST_T0, FPU_REGS_OFS));
++	rv(LOAD(F3_LW, HOST_T3, HOST_T1, FPU_TAGS_OFS));
++	gen_fpu_slot(HOST_T0, dst, false);
++	gen_fpu_slot(HOST_T1, dst, true);
++	rv(STORE(F3_SD, HOST_T2, HOST_T0, FPU_REGS_OFS));
++	rv(STORE(F3_SW, HOST_T3, HOST_T1, FPU_TAGS_OFS));
++}
++
++static void gen_fpu_xchg(HostReg a,HostReg b) {
++	gen_fpu_slot(HOST_T0, a, false);
++	gen_fpu_slot(HOST_T1, b, false);
++	rv(LOAD(F3_LD, HOST_T2, HOST_T0, FPU_REGS_OFS));
++	rv(LOAD(F3_LD, HOST_T3, HOST_T1, FPU_REGS_OFS));
++	rv(STORE(F3_SD, HOST_T2, HOST_T1, FPU_REGS_OFS));
++	rv(STORE(F3_SD, HOST_T3, HOST_T0, FPU_REGS_OFS));
++	gen_fpu_slot(HOST_T0, a, true);
++	gen_fpu_slot(HOST_T1, b, true);
++	rv(LOAD(F3_LW, HOST_T2, HOST_T0, FPU_TAGS_OFS));
++	rv(LOAD(F3_LW, HOST_T3, HOST_T1, FPU_TAGS_OFS));
++	rv(STORE(F3_SW, HOST_T2, HOST_T1, FPU_TAGS_OFS));
++	rv(STORE(F3_SW, HOST_T3, HOST_T0, FPU_TAGS_OFS));
++}
++
++// fpu.regs[idx] from the guest single (lo) or double (hi:lo) bit pattern
++static void gen_fpu_load(HostReg idx,HostReg lo,HostReg hi,bool f64) {
++	gen_fpu_slot(HOST_T0, idx, false);
++	if (f64) {
++		rv(STORE(F3_SW, lo, HOST_T0, FPU_REGS_OFS));
++		rv(STORE(F3_SW, hi, HOST_T0, FPU_REGS_OFS + 4));
++		return;
++	}
++	rv(RV_R(OPC_OP_FP, 0, 0x78, 0, lo, 0));		// fmv.w.x f0,lo
++	rv(FP_R(0x21, 0, 0, 0));				// fcvt.d.s f0,f0
++	rv(FSD(0, HOST_T0, FPU_REGS_OFS));
++}
++
++// guest single (lo) or double (hi:lo) bit pattern of fpu.regs[idx]
++static void gen_fpu_store(HostReg idx,HostReg lo,HostReg hi,bool f64) {
++	gen_fpu_slot(HOST_T0, idx, false);
++	if (f64) {
++		rv(LOAD(F3_LW, hi, HOST_T0, FPU_REGS_OFS + 4));
++		rv(LOAD(F3_LW, lo, HOST_T0, FPU_REGS_OFS));
++		return;
++	}
++	rv(FLD(0, HOST_T0, FPU_REGS_OFS));
++	rv(FP_R(0x20, 0, 0, 1));				// fcvt.s.d f0,f0
++	rv(RV_R(OPC_OP_FP, 0, 0x70, lo, 0, 0));		// fmv.x.w lo,f0
++}
++
++// fpu.regs[st] = fpu.regs[st] op fpu.regs[other] in double precision
++static void gen_fpu_arith(DrcFpuOp op,HostReg st,HostReg other) {
++	static const Bit32u f7[] = { 0x01, 0x09, 0x05, 0x05, 0x0d, 0x0d };	// fadd.d, fmul.d, fsub.d, fdiv.d
++	bool rev = op == DRC_FPU_SUBR || op == DRC_FPU_DIVR;
++	gen_fpu_slot(HOST_T0, st, false);
++	gen_fpu_slot(HOST_T1, other, false);
++	rv(FLD(0, HOST_T0, FPU_REGS_OFS));
++	rv(FLD(1, HOST_T1, FPU_REGS_OFS));
++	rv(FP_R(f7[op], 0, rev ? 1 : 0, rev ? 0 : 1));
++	rv(FSD(0, HOST_T0, FPU_REGS_OFS));
++}
++#endif
++
++// set dest_reg to 1 if the 32bit comparison of reg_a with reg_b meets cond, 0 otherwise
++// compared sign-extended, which keeps the unsigned order of 32bit values
++static void gen_set_condition(HostReg dest_reg,HostReg reg_a,HostReg reg_b,DrcCond cond) {
++	rv(SEXT_W(HOST_T0, reg_a));
++	rv(SEXT_W(HOST_T1, reg_b));
++	switch (cond) {
++		case DRC_COND_E:
++			rv(XOR(dest_reg, HOST_T0, HOST_T1));
++			rv(SLTIU(dest_reg, dest_reg, 1));
++			break;
++		case DRC_COND_NE:
++			rv(XOR(dest_reg, HOST_T0, HOST_T1));
++			rv(SLTU(dest_reg, HOST_ZERO, dest_reg));
++			break;
++		case DRC_COND_LU: rv(SLTU(dest_reg, HOST_T0, HOST_T1)); break;
++		case DRC_COND_GU: rv(SLTU(dest_reg, HOST_T1, HOST_T0)); break;
++		case DRC_COND_GEU:
++			rv(SLTU(dest_reg, HOST_T0, HOST_T1));
++			rv(XORI(dest_reg, dest_reg, 1));
++			break;
++		case DRC_COND_LEU:
++			rv(SLTU(dest_reg, HOST_T1, HOST_T0));
++			rv(XORI(dest_reg, dest_reg, 1));
++			break;
++		case DRC_COND_L: rv(SLT(dest_reg, HOST_T0, HOST_T1)); break;
++		case DRC_COND_G: rv(SLT(dest_reg, HOST_T1, HOST_T0)); break;
++		case DRC_COND_GE:
++			rv(SLT(dest_reg, HOST_T0, HOST_T1));
++			rv(XORI(dest_reg, dest_reg, 1));
++			break;
++		case DRC_COND_LE:
++			rv(SLT(dest_reg, HOST_T1, HOST_T0));
++			rv(XORI(dest_reg, dest_reg, 1));
++			break;
++		case DRC_COND_NEG:
++			rv(SUBW(dest_reg, HOST_T0, HOST_T1));
++			rv(SLT(dest_reg, dest_reg, HOST_ZERO));
++			break;
++		case DRC_COND_POS:
++			rv(SUBW(dest_reg, HOST_T0, HOST_T1));
++			rv(SLT(dest_reg, dest_reg, HOST_ZERO));
++			rv(XORI(dest_reg, dest_reg, 1));
++			break;
++	}
++}
++
++// the lower 32bit (dword==true) or 16bit (dword==false) of reg into HOST_T0
++static void gen_test_word(HostReg reg,bool dword) {
++	rv(dword ? SEXT_W(HOST_T0, reg) : SLLI(HOST_T0, reg, 48));
++}
++
++// short conditional jump (+-127 bytes) if register is zero
++// the destination is set by gen_fill_branch() later
++static Bit64u gen_create_branch_on_zero(HostReg reg,bool dword) {
++	gen_test_word(reg, dword);
++	Bit64u pos = (Bit64u)cache.pos;
++	rv(RV_B(F3_BEQ, HOST_T0, HOST_ZERO, 0));
++	return pos;
++}
++
++// short conditional jump (+-127 bytes) if register is nonzero
++// the destination is set by gen_fill_branch() later
++static Bit64u gen_create_branch_on_nonzero(HostReg reg,bool dword) {
++	gen_test_word(reg, dword);
++	Bit64u pos = (Bit64u)cache.pos;
++	rv(RV_B(F3_BNE, HOST_T0, HOST_ZERO, 0));
++	return pos;
++}
++
++// calculate relative offset and fill it into the location pointed to by data
++static void gen_fill_branch(DRC_PTR_SIZE_IM data) {
++	gen_fill_jump(data);
++}
++
++// long branches skip a jal on the inverted condition, the jal is filled later
++static Bit64u gen_create_branch_long(Bit32u inv_f3,HostReg a,HostReg b) {
++	rv(RV_B(inv_f3, a, b, 8));
++	return gen_create_jump();
++}
++
++// conditional jump if register is nonzero
++// for isdword==true the 32bit of the register are tested
++// for isdword==false the lowest 8bit of the register are tested
++static Bit64u gen_create_branch_long_nonzero(HostReg reg,bool dword) {
++	rv(dword ? SEXT_W(HOST_T0, reg) : ANDI(HOST_T0, reg, 0xff));
++	return gen_create_branch_long(F3_BEQ, HOST_T0, HOST_ZERO);
++}
++
++// compare 32bit-register against zero and jump if value less/equal than zero
++static Bit64u gen_create_branch_long_leqzero(HostReg reg) {
++	rv(SEXT_W(HOST_T0, reg));
++	return gen_create_branch_long(F3_BLT, HOST_ZERO, HOST_T0);
++}
++
++// calculate long relative offset and fill it into the location pointed to by data
++static void gen_fill_branch_long(Bit64u data) {
++	gen_fill_jump(data);
++}
++
++extern "C" char __executable_start, _end;
++
++// map the code cache near the executable, so helpers are in auipc range:
++// below it, or above leaving 1GB for the heap of a non-PIE executable
++static Bit8u* cache_alloc_code(Bitu size) {
++	Bit64u exe = (Bit64u)&__executable_start;
++	Bit64u pagesize = sysconf(_SC_PAGESIZE);
++	void* p = MAP_FAILED;
++	if (exe > size + 0x200000) {
++		Bit64u hint = (exe - size - 0x100000) & ~(pagesize - 1);
++		p = mmap((void*)hint, size, PROT_READ|PROT_WRITE|PROT_EXEC,
++			MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0);
++	}
++	if (p == MAP_FAILED) {
++		Bit64u hint = ((Bit64u)&_end + 0x40000000) & ~(pagesize - 1);
++		p = mmap((void*)hint, size, PROT_READ|PROT_WRITE|PROT_EXEC,
++			MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0);
++	}
++	if (p == MAP_FAILED)
++		p = mmap(NULL, size, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
++	if (p == MAP_FAILED) return NULL;
++	Bit64u lo = (Bit64u)p < exe ? (Bit64u)p : exe;
++	Bit64u hi = (Bit64u)p + size > (Bit64u)&_end ? (Bit64u)p + size : (Bit64u)&_end;
++	if (hi - lo < 0x7ffff000ULL) call_stanza = 6;
++	rv_probe_hwcaps();
++	LOG_MSG("DYNREC: code cache at %p, %s auipc range, misaligned accesses %s", p,
++		call_stanza == 6 ? "in" : "out of", rv_misaligned_fast ? "fast" : "split");
++	return (Bit8u*)p;
++}
++
++// the flush syscall synchronizes all harts; a local fence.i with the per
++// thread fence.i on migration (PR_RISCV_SET_ICACHE_FLUSH_CTX) left stale
++// instructions at fresh block starts on the SpacemiT X100 (SIGILL)
++static void gen_sync_icache(Bit8u* start,Bit8u* end) {
++	__builtin___clear_cache((char*)start, (char*)end);
++}
++
++static void cache_block_closing(Bit8u* block_start,Bitu block_size) {
++	gen_sync_icache(block_start, block_start + block_size);
++}
++
++static void cache_block_before_close(void) {}
++
++#if defined(DRC_USE_LINK_PATCH)
++// direct jump of 8 bytes: jal (+-1MB) and nop, or auipc and jalr
++static bool gen_link_patch(Bit8u * site,Bit8u * target,Bit8u * saved) {
++	Bit64s disp = (Bit64s)target - (Bit64s)site;
++	Bit32s hi, lo;
++	Bit32u code[2];
++	if (sfits(disp, 21)) {
++		code[0] = RV_J(HOST_ZERO, disp);
++		code[1] = NOP;
++	} else if (split_hi_lo(disp, hi, lo)) {
++		code[0] = AUIPC(HOST_T0, hi);
++		code[1] = JALR(HOST_ZERO, HOST_T0, lo);
++	} else return false;
++	memcpy(saved, site, DRC_LINK_PATCH_SIZE);
++	memcpy(site, code, DRC_LINK_PATCH_SIZE);
++	gen_sync_icache(site, site + DRC_LINK_PATCH_SIZE);
++	return true;
++}
++
++static void gen_link_unpatch(Bit8u * site,const Bit8u * saved) {
++	memcpy(site, saved, DRC_LINK_PATCH_SIZE);
++	gen_sync_icache(site, site + DRC_LINK_PATCH_SIZE);
++}
++#endif
++
++// ra and s0 to s11 saved by gen_run_code
++#define RUN_FRAME 112
++
++// gen_run_code is assumed to be called exactly once
++static Bit8u* epilog_addr;
++static void gen_run_code(void) {
++	static const HostReg saved[] = {
++		HOST_RA, HOST_S0, HOST_S1, HOST_S2, HOST_S3, HOST_S4, HOST_S5,
++		HOST_S6, HOST_S7, HOST_S8, HOST_S9, HOST_S10, HOST_S11
++	};
++	// prolog, the code pointer is passed in a0
++	rv(ADDI(HOST_SP, HOST_SP, -RUN_FRAME));
++	for (Bitu i = 0; i < sizeof(saved)/sizeof(saved[0]); i++) rv(STORE(F3_SD, saved[i], HOST_SP, i * 8));
++	gen_mov_imm64(FC_REGS_ADDR, (Bit64u)&cpu_regs);
++	gen_mov_imm64(FC_SEGS_ADDR, (Bit64u)&Segs);
++	gen_mov_imm64(LFLAGS_REG, (Bit64u)&lflags);
++#if C_FPU
++	gen_mov_imm64(FPU_REG, (Bit64u)&fpu);
++#endif
++	gen_mov_imm64(DYNREC_REG, (Bit64u)&core_dynrec);
++	gen_mov_imm64(CACHE_REG, (Bit64u)&cache);
++	gen_mov_imm64(BLOCKS_REG, (Bit64u)cache_blocks);
++#if defined(DRC_USE_INLINE_MEMORY)
++	gen_mov_imm64(TLBR_REG, (Bit64u)&paging.tlb.read);
++	gen_mov_imm64(TLBW_REG, (Bit64u)&paging.tlb.write);
++#endif
++	rv(JALR(HOST_ZERO, HOST_A0, 0));
++
++	// epilog, FC_RETOP is already the return value
++	epilog_addr = cache.pos;
++	for (Bitu i = 0; i < sizeof(saved)/sizeof(saved[0]); i++) rv(LOAD(F3_LD, saved[i], HOST_SP, i * 8));
++	rv(ADDI(HOST_SP, HOST_SP, RUN_FRAME));
++	rv(JALR(HOST_ZERO, HOST_RA, 0));
++}
++
++// return from a function through the epilog of gen_run_code
++static void gen_return_function(void) {
++	Bit64s disp = (Bit64s)epilog_addr - (Bit64s)cache.pos;
++	Bit32s hi, lo;
++	if (sfits(disp, 21)) {
++		rv(RV_J(HOST_ZERO, disp));
++		return;
++	}
++	if (split_hi_lo(disp, hi, lo)) {
++		rv(AUIPC(HOST_T0, hi));
++		rv(JALR(HOST_ZERO, HOST_T0, lo));
++		return;
++	}
++	gen_mov_imm64(HOST_T0, (Bit64u)epilog_addr, false);
++	rv(JALR(HOST_ZERO, HOST_T0, 0));
++}
++
++// zero-extend (byte/word) or sign-extend (dword) FC_RETOP to the operand size
++static Bit32u* gen_fill_extend(Bit32u* op,Bitu size) {
++	switch (size) {
++		case 1: *op++ = ANDI(FC_RETOP, FC_RETOP, 0xff); break;
++		case 2: *op++ = ZEXT_H(FC_RETOP, FC_RETOP); break;
++		default: break;		// the W operations sign-extend
++	}
++	return op;
++}
++
++// code replacing a call to a function by a simpler function or inline
++// code at op, returns its end; it must fit a call stanza (see do_gen_call)
++static Bit32u* gen_fill_function_code(Bit32u* op,void* fct_ptr,Bitu flags_type) {
++	Bitu size = 4;
++
++#if defined(DRC_FLAGS_INVALIDATION_DCODE)
++	// functions with the carry passed in FC_OP3, ADC/SBB are done inline
++	bool carry = (flags_type & DRC_FTYPE_CF) != 0;
++	flags_type &= ~DRC_FTYPE_CF;
++	if (carry && flags_type >= t_ADCb && flags_type <= t_SBBd) {
++		bool adc = flags_type == t_ADCb || flags_type == t_ADCw || flags_type == t_ADCd;
++		*op++ = adc ? ADDW(FC_RETOP, FC_OP1, FC_OP2) : SUBW(FC_RETOP, FC_OP1, FC_OP2);
++		*op++ = adc ? ADDW(FC_RETOP, FC_RETOP, FC_OP3) : SUBW(FC_RETOP, FC_RETOP, FC_OP3);
++		size = (flags_type == t_ADCb || flags_type == t_SBBb) ? 1 :
++			(flags_type == t_ADCw || flags_type == t_SBBw) ? 2 : 4;
++		return gen_fill_extend(op, size);
++	}
++#endif
++
++	switch (flags_type) {
++#if defined(DRC_FLAGS_INVALIDATION_DCODE)
++		case t_ADDb: case t_ORb: case t_ADCb: case t_SBBb: case t_ANDb:
++		case t_SUBb: case t_XORb: case t_INCb: case t_DECb: case t_NEGb:
++		case t_SHLb: case t_SHRb: case t_SARb:
++			size = 1;
++			break;
++		case t_ADDw: case t_ORw: case t_ADCw: case t_SBBw: case t_ANDw:
++		case t_SUBw: case t_XORw: case t_INCw: case t_DECw: case t_NEGw:
++		case t_SHLw: case t_SHRw: case t_SARw:
++			size = 2;
++			break;
++#endif
++		default:
++			break;
++	}
++
++	switch (flags_type) {
++#if defined(DRC_FLAGS_INVALIDATION_DCODE)
++		// try to avoid function calls but rather directly fill in code
++		case t_ADDb:
++		case t_ADDw:
++		case t_ADDd:
++			*op++ = ADDW(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_ORb:
++		case t_ORw:
++		case t_ORd:
++			*op++ = OR(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_ADCb:
++		case t_ADCw:
++		case t_ADCd:
++		case t_SBBb:
++		case t_SBBw:
++		case t_SBBd: {
++			bool adc = flags_type == t_ADCb || flags_type == t_ADCw || flags_type == t_ADCd;
++			*op++ = adc ? ADDW(CARRY_REG, FC_OP1, FC_OP2) : SUBW(CARRY_REG, FC_OP1, FC_OP2);
++			op = do_gen_call((void*)get_CF, op, 0);
++			*op++ = SLTU(FC_RETOP, HOST_ZERO, FC_RETOP);	// get_CF returns any nonzero value
++			*op++ = adc ? ADDW(FC_RETOP, CARRY_REG, FC_RETOP) : SUBW(FC_RETOP, CARRY_REG, FC_RETOP);
++			break;
++		}
++		case t_ANDb:
++		case t_ANDw:
++		case t_ANDd:
++			*op++ = AND(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_SUBb:
++		case t_SUBw:
++		case t_SUBd:
++			*op++ = SUBW(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_XORb:
++		case t_XORw:
++		case t_XORd:
++			*op++ = XOR(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_CMPb:
++		case t_CMPw:
++		case t_CMPd:
++		case t_TESTb:
++		case t_TESTw:
++		case t_TESTd:
++			return op;
++		case t_INCb:
++		case t_INCw:
++		case t_INCd:
++			*op++ = ADDIW(FC_RETOP, FC_OP1, 1);
++			break;
++		case t_DECb:
++		case t_DECw:
++		case t_DECd:
++			*op++ = ADDIW(FC_RETOP, FC_OP1, -1);
++			break;
++		case t_NEGb:
++		case t_NEGw:
++		case t_NEGd:
++			*op++ = SUBW(FC_RETOP, HOST_ZERO, FC_OP1);
++			break;
++		case t_SHLb:
++		case t_SHLw:
++		case t_SHLd:
++			*op++ = SLLW(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_SHRb:
++		case t_SHRw:
++			*op++ = size == 1 ? ANDI(FC_RETOP, FC_OP1, 0xff) : ZEXT_H(FC_RETOP, FC_OP1);
++			*op++ = SRLW(FC_RETOP, FC_RETOP, FC_OP2);
++			return op;
++		case t_SHRd:
++			*op++ = SRLW(FC_RETOP, FC_OP1, FC_OP2);
++			return op;
++		case t_SARb:
++		case t_SARw:
++			*op++ = size == 1 ? SEXT_B(FC_RETOP, FC_OP1) : SEXT_H(FC_RETOP, FC_OP1);
++			*op++ = SRAW(FC_RETOP, FC_RETOP, FC_OP2);
++			break;
++		case t_SARd:
++			*op++ = SRAW(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_ROLd:
++			*op++ = ROLW(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++		case t_RORd:
++			*op++ = RORW(FC_RETOP, FC_OP1, FC_OP2);
++			break;
++#endif
++		default:
++			return do_gen_call(fct_ptr, op, call_stanza);
++	}
++	return gen_fill_extend(op, size);
++}
++
++// called when a call to a function can be replaced by a
++// call to a simpler function
++static void gen_fill_function_ptr(Bit8u * pos,void* fct_ptr,Bitu flags_type) {
++	Bit32u* end = (Bit32u*)pos + call_stanza;
++	Bit32u* op = gen_fill_function_code((Bit32u*)pos, fct_ptr, flags_type);
++	__ASSERT(op <= end, "riscv64: call stanza overflow\n");
++	gen_stanza_pad(op, end);
++}
++
++// mov 16bit value from Segs[index] into dest_reg using FC_SEGS_ADDR (index modulo 2 must be zero)
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_seg16_to_reg(HostReg dest_reg,Bitu index) {
++	gen_mov_word_to_reg(dest_reg, (Bit8u*)&Segs + index, false);
++}
++
++// mov 32bit value from Segs[index] into dest_reg using FC_SEGS_ADDR (index modulo 4 must be zero)
++static void gen_mov_seg32_to_reg(HostReg dest_reg,Bitu index) {
++	gen_mov_word_to_reg(dest_reg, (Bit8u*)&Segs + index, true);
++}
++
++// add a 32bit value from Segs[index] to a full register using FC_SEGS_ADDR (index modulo 4 must be zero)
++static void gen_add_seg32_to_reg(HostReg reg,Bitu index) {
++	gen_add(reg, (Bit8u*)&Segs + index);
++}
++
++// mov 16bit value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (index modulo 2 must be zero)
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_regval16_to_reg(HostReg dest_reg,Bitu index) {
++	gen_mov_word_to_reg(dest_reg, (Bit8u*)&cpu_regs + index, false);
++}
++
++// mov 32bit value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (index modulo 4 must be zero)
++static void gen_mov_regval32_to_reg(HostReg dest_reg,Bitu index) {
++	gen_mov_word_to_reg(dest_reg, (Bit8u*)&cpu_regs + index, true);
++}
++
++// move an 8bit value from cpu_regs[index]  into dest_reg using FC_REGS_ADDR
++// the upper 24bit of the destination register can be destroyed
++// this function does not use FC_OP1/FC_OP2 as dest_reg as these
++// registers might not be directly byte-accessible on some architectures
++static void gen_mov_regbyte_to_reg_low(HostReg dest_reg,Bitu index) {
++	gen_mov_byte_to_reg_low(dest_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move an 8bit value from cpu_regs[index]  into dest_reg using FC_REGS_ADDR
++// the upper 24bit of the destination register can be destroyed
++// this function can use FC_OP1/FC_OP2 as dest_reg which are
++// not directly byte-accessible on some architectures
++static void INLINE gen_mov_regbyte_to_reg_low_canuseword(HostReg dest_reg,Bitu index) {
++	gen_mov_byte_to_reg_low_canuseword(dest_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move 16bit of register into cpu_regs[index] using FC_REGS_ADDR (index modulo 2 must be zero)
++static void gen_mov_regval16_from_reg(HostReg src_reg,Bitu index) {
++	gen_mov_word_from_reg(src_reg, (Bit8u*)&cpu_regs + index, false);
++}
++
++// move 32bit of register into cpu_regs[index] using FC_REGS_ADDR (index modulo 4 must be zero)
++static void gen_mov_regval32_from_reg(HostReg src_reg,Bitu index) {
++	gen_mov_word_from_reg(src_reg, (Bit8u*)&cpu_regs + index, true);
++}
++
++// move the lowest 8bit of a register into cpu_regs[index] using FC_REGS_ADDR
++static void gen_mov_regbyte_from_reg_low(HostReg src_reg,Bitu index) {
++	gen_mov_byte_from_reg_low(src_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// add a 32bit value from cpu_regs[index] to a full register using FC_REGS_ADDR (index modulo 4 must be zero)
++static void gen_add_regval32_to_reg(HostReg reg,Bitu index) {
++	gen_add(reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move 32bit (dword==true) or 16bit (dword==false) of a register into cpu_regs[index] using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
++static void gen_mov_regword_from_reg(HostReg src_reg,Bitu index,bool dword) {
++	gen_mov_word_from_reg(src_reg, (Bit8u*)&cpu_regs + index, dword);
++}
++
++// move a 32bit (dword==true) or 16bit (dword==false) value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_regword_to_reg(HostReg dest_reg,Bitu index,bool dword) {
++	gen_mov_word_to_reg(dest_reg, (Bit8u*)&cpu_regs + index, dword);
++}

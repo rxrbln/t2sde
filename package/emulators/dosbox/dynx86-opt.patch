@@ -1,0 +1,3725 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/dosbox/dynx86-opt.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+dyn_x86: faster generated code for i586 and later x86 hosts
+
+Memory accesses look up the TLB inline with ecx as the only scratch
+register, the address and data stay in their allocated registers. The
+TLB miss and unaligned slow paths are emitted out of line at the block
+end and preserve eax/edx, a miss calls the *_checked method of the page
+handler directly through its vtable (GCC, Itanium C++ ABI). Byte, word
+and dword accesses, PUSH/POP, MOV Ev,imm, FLDCW/FNSTCW and x87 memory
+operands use this path. Byte and word write misses inside the VGA direct
+write window store to video memory directly, writes whose address lies in
+the window at translation check it inline first.
+
+Addresses: in 32-bit code segment bases are constants at translation,
+checked once per block, a change translates the block again without them;
+in 16-bit code this holds for ds and ss. An effective address used once by
+the following access stays pending as base+disp and is formed by the TLB
+lookup lea, also across the read and write of read-modify-write
+instructions. A constant address on a directly mapped page compares the
+TLB entry with its value at translation and accesses the host address.
+The stack mask is a constant checked once per block, PUSH/POP address the
+slot directly. PUSHA/POPA access their frame on one directly mapped page
+without stack wrap, otherwise in one helper call.
+
+Block exits jump directly to linked blocks with a rel32 patched on link
+and unlink, the link lists are doubly linked, unlinked exits go through a
+stub setting the running block. RET and indirect JMP/CALL continue at the
+last target of the exit and fall back to a global table of computed
+targets before returning to the dispatcher. The cycle counter is reduced
+in memory right before a linked exit and checked there. Blocks hold up to
+64 instructions within half of CACHE_MAXSIZE.
+
+Flags: the guest code is scanned up to 8 instructions ahead, following
+jumps two levels deep; flags overwritten before they are read are not
+saved with the microcoded PUSHFD but get a dummy slot, also inside a block,
+and a PUSHFD of flags discarded unread becomes a NOP. The flags slot is
+restored with SAHF and an add recreating OF instead of POPFD, conditional
+exits test it on the stack. Scanned bytes past the block are added to its
+write map. SHLD/SHRD with a nonzero immediate count no longer load the old
+flags. Byte registers are allocated from ebx down, ecx last.
+
+SETcc, BT/BTS/BTR/BTC Ev,Gv and SAHF/LAHF are translated instead of
+ending the block. Shifts and rotates by one use the count 1 encoding,
+RCL/RCR with an immediate count are microcoded on in order cores. 32-bit
+DIV/IDIV check for overflow first and use the host divide.
+
+REP MOVS/STOS run through a string run helper shared with dynrec
+(src/cpu/string_runs.h), with a checked mode stopping at a faulting
+element. save_info grows as needed. DOSBOX_PERF_MAP=1 writes a perf map
+of the generated blocks.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+diff --git a/src/cpu/core_dyn_x86.cpp b/src/cpu/core_dyn_x86.cpp
+--- a/src/cpu/core_dyn_x86.cpp
++++ b/src/cpu/core_dyn_x86.cpp
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -23,11 +24,16 @@
+ #if (C_DYNAMIC_X86)
+ 
+ #include <assert.h>
++#include <unordered_set>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <stddef.h>
+ #include <stdlib.h>
++#include <vector>
++#if !defined(WIN32)
++#include <unistd.h>
++#endif
+ 
+ #if defined (WIN32)
+ #include <windows.h>
+@@ -49,6 +55,7 @@
+ #include "cpu.h"
+ #include "debug.h"
+ #include "paging.h"
++#include "vga.h"
+ #include "inout.h"
+ #include "fpu.h"
+ 
+@@ -113,6 +120,7 @@ enum BlockReturn {
+ 	BR_Normal=0,
+ 	BR_Cycles,
+ 	BR_Link1,BR_Link2,
++	BR_SegChange,
+ 	BR_Opcode,
+ #if (C_DEBUG)
+ 	BR_OpcodeFull,
+@@ -179,6 +187,10 @@ static struct {
+ } dyn_dh_fpu;
+ 
+ 
++// exits recorded after a PUSHFD that became a NOP need a dummy flags slot
++static Bitu dyn_save_info_used(void);
++static void dyn_mark_noflagslot(Bitu first);
++
+ #include "core_dyn_x86/risc_x86.h"
+ 
+ struct DynState {
+@@ -278,7 +290,7 @@ restart_core:
+ 	CacheBlock * block=chandler->FindCacheBlock(ip_point&4095);
+ 	if (!block) {
+ 		if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) {
+-			block=CreateCacheBlock(chandler,ip_point,32);
++			block=CreateCacheBlock(chandler,ip_point,64);
+ 		} else {
+ 			Bitu old_cycles=CPU_Cycles;
+ 			CPU_Cycles=1;
+@@ -293,6 +305,11 @@ restart_core:
+ 		}
+ 	}
+ run_block:
++	// generated code checks the cycles at its linked exits only
++	if (GCC_UNLIKELY(CPU_Cycles<=0)) {
++		if (dyn_dh_fpu.state_used) DH_FPU_SAVE_REINIT
++		return CBRET_NONE;
++	}
+ 	cache.block.running=0;
+ 	BlockReturn ret=gen_runcode(block->cache.start);
+ 	switch (ret) {
+@@ -347,6 +364,12 @@ run_block:
+ 		if (dyn_dh_fpu.state_used) DH_FPU_SAVE_REINIT
+ 		return CPU_Core_Full_Run();
+ #endif
++	case BR_SegChange:
++		// a constant segment base changed, translate the block again without them
++		dyn_segconst_off.insert((Bit32u)((cache.block.running->page.handler->GetPhysPage()<<12)|
++			cache.block.running->page.start));
++		cache.block.running->Clear();
++		goto restart_core;
+ 	case BR_Link1:
+ 	case BR_Link2:
+ 		{
+@@ -355,7 +378,11 @@ run_block:
+ 			if (temp_handler->flags & PFLAG_HASCODE) {
+ 				block=temp_handler->FindCacheBlock(temp_ip & 4095);
+ 				if (!block) goto restart_core;
++				// replace a link made for another computed target
++				cache.block.running->Unlink(ret==BR_Link2);
++				cache.block.running->link_ip=temp_ip;
+ 				cache.block.running->LinkTo(ret==BR_Link2,block);
++				dyn_ind_insert(temp_ip,block);
+ 				goto run_block;
+ 			}
+ 		}
+diff --git a/src/cpu/core_dyn_x86/cache.h b/src/cpu/core_dyn_x86/cache.h
+--- a/src/cpu/core_dyn_x86/cache.h
++++ b/src/cpu/core_dyn_x86/cache.h
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -21,10 +22,16 @@
+ class CacheBlock {
+ public:
+ 	void Clear(void);
++	// remove the link of the given index, pointing it to the standard linkcode
++	void Unlink(Bitu index);
++	// point the link and its direct jump of the block exit at toblock
++	void SetLink(Bitu index,CacheBlock * toblock);
+ 	void LinkTo(Bitu index,CacheBlock * toblock) {
+ 		assert(toblock);
+-		link[index].to=toblock;
++		SetLink(index,toblock);
+ 		link[index].next=toblock->link[index].from;
++		if (link[index].next) link[index].next->link[index].prev=&link[index].next;
++		link[index].prev=&toblock->link[index].from;
+ 		toblock->link[index].from=this;
+ 	}
+ 	struct {
+@@ -47,10 +54,52 @@ public:
+ 		CacheBlock * to;
+ 		CacheBlock * next;
+ 		CacheBlock * from;
++		CacheBlock * * prev;			// pointer pointing at this block in the from list
++		Bit8u * jmp;					// rel32 of the direct jump to the linked block
++		Bit8u * stub;					// exit code of the unlinked jump, sets cache.block.running
+ 	} link[2];
++	PhysPt link_ip;		// linear target link[0] was made for, for computed targets
++	Bitu ind_slot;		// slot+1 of this block in the computed target table, 0 if none
+ 	CacheBlock * crossblock;
+ };
+ 
++// computed jump targets by linear address, looked up by the generated code
++#define DYN_IND_SIZE 2048
++static struct {
++	PhysPt * ip;		// an invalid slot holds an ip that does not hash to it
++	Bit8u * * code;
++	CacheBlock * * block;
++} dyn_ind;
++
++static void dyn_ind_reset(void) {
++	if (!dyn_ind.ip) {
++		dyn_ind.ip=new PhysPt[DYN_IND_SIZE];
++		dyn_ind.code=new Bit8u*[DYN_IND_SIZE];
++		dyn_ind.block=new CacheBlock*[DYN_IND_SIZE];
++	}
++	for (Bitu i=0;i<DYN_IND_SIZE;i++) {
++		dyn_ind.ip[i]=(PhysPt)(i^1);
++		dyn_ind.code[i]=0;
++		dyn_ind.block[i]=0;
++	}
++}
++
++static void dyn_ind_remove(Bitu slot) {
++	dyn_ind.ip[slot]=(PhysPt)(slot^1);
++	dyn_ind.block[slot]->ind_slot=0;
++	dyn_ind.block[slot]=0;
++}
++
++static void dyn_ind_insert(PhysPt ip,CacheBlock * block) {
++	Bitu slot=ip&(DYN_IND_SIZE-1);
++	if (block->ind_slot) dyn_ind_remove(block->ind_slot-1);
++	if (dyn_ind.block[slot]) dyn_ind_remove(slot);
++	dyn_ind.ip[slot]=ip;
++	dyn_ind.code[slot]=block->cache.start;
++	dyn_ind.block[slot]=block;
++	block->ind_slot=slot+1;
++}
++
+ static struct {
+ 	struct {
+ 		CacheBlock * first;
+@@ -66,11 +115,21 @@ static struct {
+ 
+ static CacheBlock link_blocks[2];
+ 
++void CacheBlock::SetLink(Bitu index,CacheBlock * toblock) {
++	link[index].to=toblock;
++	if (!link[index].jmp) return;
++	Bit8u * target=(toblock==&link_blocks[index]) ? link[index].stub : toblock->cache.start;
++	*(Bit32u*)link[index].jmp=(Bit32u)(target-(link[index].jmp+4));
++}
++
+ class CodePageHandler : public PageHandler {
+ public:
+ 	CodePageHandler() {
+ 		invalidation_map=NULL;
+ 	}
++	Bitu GetPhysPage(void) {
++		return phys_page;
++	}
+ 	void SetupAt(Bitu _phys_page,PageHandler * _old_pagehandler) {
+ 		phys_page=_phys_page;
+ 		old_pagehandler=_old_pagehandler;
+@@ -289,7 +348,7 @@ public:
+ 	}
+ 	void Release(void) {
+ 		MEM_SetPageHandler(phys_page,1,old_pagehandler);
+-		PAGING_ClearTLB();
++		PAGING_UnlinkPhysPage(phys_page);
+ 		if (prev) prev->next=next;
+ 		else cache.used_pages=next;
+ 		if (next) next->prev=prev;
+@@ -352,6 +411,16 @@ static CacheBlock * cache_getblock(void) {
+ 	return ret;
+ }
+ 
++void CacheBlock::Unlink(Bitu ind) {
++	if (link[ind].to==&link_blocks[ind]) return;
++	// doubly linked from list, unlink without searching
++	*link[ind].prev=link[ind].next;
++	if (link[ind].next) link[ind].next->link[ind].prev=link[ind].prev;
++	SetLink(ind,&link_blocks[ind]);
++	link[ind].next=0;
++	link[ind].prev=0;
++}
++
+ void CacheBlock::Clear(void) {
+ 	Bitu ind;
+ 	/* Check if this is not a cross page block */
+@@ -361,21 +430,14 @@ void CacheBlock::Clear(void) {
+ 		while (fromlink) {
+ 			CacheBlock * nextlink=fromlink->link[ind].next;
+ 			fromlink->link[ind].next=0;
+-			fromlink->link[ind].to=&link_blocks[ind];
++			fromlink->link[ind].prev=0;
++			fromlink->SetLink(ind,&link_blocks[ind]);
+ 			fromlink=nextlink;
+ 		}
+-		if (link[ind].to!=&link_blocks[ind]) {
+-			CacheBlock * * wherelink=&link[ind].to->link[ind].from;
+-			while (*wherelink != this && *wherelink) {
+-				wherelink = &(*wherelink)->link[ind].next;
+-			}
+-			if(*wherelink) 
+-				*wherelink = (*wherelink)->link[ind].next;
+-			else
+-				LOG(LOG_CPU,LOG_ERROR)("Cache anomaly. please investigate");
+-		}
++		Unlink(ind);
+ 	} else 
+ 		cache_addunsedblock(this);
++	if (ind_slot) dyn_ind_remove(ind_slot-1);
+ 	if (crossblock) {
+ 		crossblock->crossblock=0;
+ 		crossblock->Clear();
+@@ -412,6 +474,8 @@ static CacheBlock * cache_openblock(void) {
+ skipresize:
+ 	block->cache.size=size;
+ 	block->cache.next=nextblock;
++	block->link[0].jmp=0;
++	block->link[1].jmp=0;
+ 	cache.pos=block->cache.start;
+ 	return block;
+ }
+@@ -424,6 +488,9 @@ static void cache_closeblock(void) {
+ 	block->link[1].from=0;
+ 	block->link[0].next=0;
+ 	block->link[1].next=0;
++	block->link[0].prev=0;
++	block->link[1].prev=0;
++	block->link_ip=0;
+ 	/* Close the block with correct alignments */
+ 	Bitu written=cache.pos-block->cache.start;
+ 	if (written>block->cache.size) {
+@@ -494,9 +561,12 @@ static void cache_init(bool enable) {
+ 			if(!cache_blocks) E_Exit("Allocating cache_blocks has failed");
+ 			memset(cache_blocks,0,sizeof(CacheBlock)*CACHE_BLOCKS);
+ 			cache.block.free=&cache_blocks[0];
++			dyn_ind_reset();
+ 			for (i=0;i<CACHE_BLOCKS-1;i++) {
+ 				cache_blocks[i].link[0].to=(CacheBlock *)1;
+ 				cache_blocks[i].link[1].to=(CacheBlock *)1;
++				cache_blocks[i].link[0].jmp=0;
++				cache_blocks[i].link[1].jmp=0;
+ 				cache_blocks[i].cache.next=&cache_blocks[i+1];
+ 			}
+ 		}
+@@ -589,9 +659,12 @@ static void cache_reset(void) {
+ 		}
+ 		memset(cache_blocks,0,sizeof(CacheBlock)*CACHE_BLOCKS);
+ 		cache.block.free=&cache_blocks[0];
++		dyn_ind_reset();
+ 		for (Bits i=0;i<CACHE_BLOCKS-1;i++) {
+ 			cache_blocks[i].link[0].to=(CacheBlock *)1;
+ 			cache_blocks[i].link[1].to=(CacheBlock *)1;
++			cache_blocks[i].link[0].jmp=0;
++			cache_blocks[i].link[1].jmp=0;
+ 			cache_blocks[i].cache.next=&cache_blocks[i+1];
+ 		}
+ 
+diff --git a/src/cpu/core_dyn_x86/decoder.h b/src/cpu/core_dyn_x86/decoder.h
+--- a/src/cpu/core_dyn_x86/decoder.h
++++ b/src/cpu/core_dyn_x86/decoder.h
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -50,8 +51,22 @@ static struct DynDecode {
+ 		Bitu reg;
+ 	} modrm;
+ 	DynReg * segprefix;
++	Bitu scan_end;		// end of guest code scanned for flag usage in the current page
++	bool flagscan;		// translating an instruction, gen_protectflags may scan for dead flags
++	bool ea_defer;		// the effective address is used once by the following access
++	bool ea_keep_req;	// or by a read and a write, the base register is not changed in between
++	bool ea_keep;
++	DynReg * ea_base;	// pending effective address base+disp, base may be 0
++	Bits ea_disp;
++	bool segconst;		// segment bases are folded into addresses as constants
++	bool stackconst;	// the stack mask is a constant
++	Bitu seg_guarded;	// segments with a checked constant base, loaded ones are no longer constant
++	Bitu seg_loaded;
+ } decode;
+ 
++// blocks whose constant segment base check failed, by physical page and offset
++static std::unordered_set<Bit32u> dyn_segconst_off;
++
+ static bool MakeCodePage(Bitu lin_addr,CodePageHandler * &cph) {
+ 	Bit8u rdval;
+ 	//Ensure page contains memory:
+@@ -124,6 +139,7 @@ static Bit8u decode_fetchb(void) {
+ 		decode.page.wmap=decode.page.code->write_map;
+ 		decode.page.invmap=decode.page.code->invalidation_map;
+ 		decode.page.index=0;
++		decode.scan_end=0;
+ 	}
+ 	decode.page.wmap[decode.page.index]+=0x01;
+ 	decode.page.index++;
+@@ -253,10 +269,43 @@ static bool decode_fetchd_imm(Bitu & val) {
+ }
+ 
+ 
++// advance the guest eip in memory unless it is held in a register
++static void dyn_eip_add(Bits imm,bool big) {
++	if ((DREG(EIP))->genreg) {
++		gen_dop_word_imm(DOP_ADD,big,DREG(EIP),imm);
++		gen_releasereg(DREG(EIP));
++		return;
++	}
++	if (!big) {
++		imm=(Bit16s)imm;
++		if (!imm) return;
++		cache_addb(0x66);
++	} else if (!imm) return;
++	bool imm8=imm>=-128 && imm<=127;
++	cache_addw(imm8 ? 0x0583 : 0x0581);		// add [eip],imm
++	cache_addd((Bit32u)(DREG(EIP))->data);
++	if (imm8) cache_addb((Bit8u)imm);
++	else if (big) cache_addd((Bit32u)imm);
++	else cache_addw((Bit16u)imm);
++}
++
+ static void dyn_reduce_cycles(void) {
+ 	gen_protectflags();
+ 	if (!decode.cycles) decode.cycles++;
+-	gen_dop_word_imm(DOP_SUB,true,DREG(CYCLES),decode.cycles);
++	if ((DREG(CYCLES))->genreg) {
++		gen_dop_word_imm(DOP_SUB,true,DREG(CYCLES),decode.cycles);
++		return;
++	}
++	// subtract in memory without loading the counter into a register
++	if (decode.cycles<0x80) {
++		cache_addw(0x2d83);		// sub dword [cycles],imm8
++		cache_addd((Bit32u)(DREG(CYCLES))->data);
++		cache_addb((Bit8u)decode.cycles);
++	} else {
++		cache_addw(0x2d81);		// sub dword [cycles],imm32
++		cache_addd((Bit32u)(DREG(CYCLES))->data);
++		cache_addd((Bit32u)decode.cycles);
++	}
+ }
+ 
+ static void dyn_save_noncritical_regs(void) {
+@@ -301,20 +350,49 @@ static INLINE void dyn_set_eip_last(void) {
+ }
+ 
+ 
+-enum save_info_type {db_exception, cycle_check, normal, fpu_restore};
++enum save_info_type {db_exception, cycle_check, normal, fpu_restore, mem_slow, link_stub, seg_guard, mem_vga};
++enum DynMemOp {dmo_readb, dmo_readw, dmo_readd, dmo_writeb, dmo_writew, dmo_writed, dmo_fpu_load, dmo_fpu_store};
+ 
+-
+-static struct {
++struct SaveInfo {
+ 	save_info_type type;
+ 	DynState state;
+ 	Bit8u * branch_pos;
+ 	Bit32u eip_change;
+ 	Bitu cycles;
+ 	Bit8u * return_pos;
+-} save_info[512];
++	Bit8u * branch_pos2;
++	DynMemOp mem_op;
++	Bit8u mem_reg;
++	Bit8u mem_addr;		// address register, 0xff for base+disp
++	Bit8u mem_base;		// base register of base+disp, 0xff for none
++	Bits mem_disp;
++	bool noflagslot;		// the exit has to push the flags slot itself
++	void * fpu_func;		// x87 memory operand: FPU_FLD/FST helper, opcode and modrm reg
++	Bit8u fpu_opcode;
++	Bit8u fpu_reg;
++	Bit8u link_index;
++};
++
++// grows on access, entries are filled at used_save_info before it is incremented
++static class SaveInfoList {
++	std::vector<SaveInfo> list;
++public:
++	SaveInfo & operator[](Bitu i) {
++		if (GCC_UNLIKELY(i>=list.size())) list.resize(i+16,SaveInfo());
++		return list[i];
++	}
++} save_info;
+ 
+ Bitu used_save_info=0;
+ 
++static Bitu dyn_save_info_used(void) {
++	return used_save_info;
++}
++
++static void dyn_mark_noflagslot(Bitu first) {
++	for (Bitu i=first;i<used_save_info;i++) save_info[i].noflagslot=true;
++}
++
+ 
+ static BlockReturn DynRunException(Bit32u eip_add,Bit32u cycle_sub,Bit32u dflags) {
+ 	reg_flags=(dflags&FMASK_TEST) | (reg_flags&(~FMASK_TEST));
+@@ -325,6 +403,36 @@ static BlockReturn DynRunException(Bit32u eip_add,Bit32u cycle_sub,Bit32u dflags
+ 	return BR_Normal;
+ }
+ 
++// cycles are reduced right before a linked exit, its flags leave on an exhausted counter
++static void dyn_exit_cycles(void) {
++	gen_protectflags();
++	x86gen.pushf_pos=0;
++	gen_releasereg(DREG(CYCLES));
++	dyn_reduce_cycles();
++	save_info[used_save_info].branch_pos=gen_create_branch_long(BR_LE);
++	save_info[used_save_info].type=cycle_check;
++	used_save_info++;
++}
++
++// direct jump patched by CacheBlock::SetLink, a further exit of the same link jumps indirectly,
++// unlinked it reaches a stub at the block end setting cache.block.running
++static void dyn_jmp_link(Bitu index,bool cycles=true) {
++	CacheBlock * block=decode.block;
++	if (cycles) dyn_exit_cycles();
++	if (block->link[index].jmp) {
++		gen_save_host_direct(&cache.block.running,(Bit32u)block);
++		gen_jmp_ptr(&block->link[index].to,offsetof(CacheBlock,cache.start));
++		return;
++	}
++	cache_addb(0xe9);
++	block->link[index].jmp=cache.pos;
++	cache_addd(0);
++	save_info[used_save_info].branch_pos=block->link[index].jmp;
++	save_info[used_save_info].link_index=(Bit8u)index;
++	save_info[used_save_info].type=link_stub;
++	used_save_info++;
++}
++
+ static void dyn_check_bool_exception(DynReg * check) {
+ 	gen_dop_byte(DOP_OR,check,0,check,0);
+ 	save_info[used_save_info].branch_pos=gen_create_branch_long(BR_NZ);
+@@ -376,9 +484,19 @@ static void dyn_check_bool_exception_ne(void) {
+ 	used_save_info++;
+ }
+ 
++static void dyn_fill_mem_slow(Bitu sct);
++static void dyn_mem_modrm(Bit8u reg,Bit8u base,Bit8u index,Bits disp);
++
+ static void dyn_fill_blocks(void) {
+ 	for (Bitu sct=0; sct<used_save_info; sct++) {
+-		gen_fill_branch_long(save_info[sct].branch_pos);
++		Bit8u * entry=cache.pos;
++		if (save_info[sct].type!=mem_slow) gen_fill_branch_long(save_info[sct].branch_pos);
++		if (save_info[sct].noflagslot) {
++			save_info[sct].noflagslot=false;
++			if (save_info[sct].type!=mem_slow && save_info[sct].type!=mem_vga && save_info[sct].type!=fpu_restore)
++				cache_addb(0x50);	// push eax, the flags slot
++			else if (save_info[sct].type==mem_slow || save_info[sct].type==mem_vga) save_info[sct].noflagslot=true;	// passed on to its exception exit
++		}
+ 		switch (save_info[sct].type) {
+ 			case db_exception:
+ 				dyn_loadstate(&save_info[sct].state);
+@@ -397,6 +515,55 @@ static void dyn_fill_blocks(void) {
+ 				dyn_save_critical_regs();
+ 				gen_return(BR_Cycles);
+ 				break;
++			case mem_slow:
++				dyn_fill_mem_slow(sct);
++				break;
++			case seg_guard:
++				dyn_loadstate(&save_info[sct].state);
++				decode.cycles=save_info[sct].cycles;
++				dyn_eip_add(save_info[sct].eip_change,cpu.code.big);
++				dyn_reduce_cycles();
++				dyn_save_critical_regs();
++				gen_save_host_direct(&cache.block.running,(Bit32u)decode.block);
++				gen_return(BR_SegChange);
++				break;
++			case mem_vga: {
++				// the TLB path of a write tried as VGA store first
++				Bit8u base=save_info[sct].mem_base,r=save_info[sct].mem_reg;
++				Bitu size=save_info[sct].mem_op==dmo_writeb ? 1 : 2;
++				cache_addb(0x8d);		// lea ecx,[base+disp]
++				dyn_mem_modrm(1,base,0xff,save_info[sct].mem_disp);
++				Bit8u * unaligned=0;
++				if (size==2) {
++					cache_addw(0xc1f6);	// test cl,1
++					cache_addb(1);
++					unaligned=gen_create_branch_long(BR_NZ);
++				}
++				cache_addw(0xe9c1);		// shr ecx,0x0c
++				cache_addb(0x0c);
++				cache_addw(0x0c8b);		// mov ecx,paging.tlb.write[ecx*4]
++				cache_addb(0x8d);
++				cache_addd((Bit32u)(&paging.tlb.write[0]));
++				cache_addw(0xc985);		// test ecx,ecx
++				Bit8u * miss=gen_create_branch_long(BR_Z);
++				if (size==2) cache_addb(0x66);
++				cache_addb(0x88+(size==2?1:0));	// mov [ecx+base+disp],reg
++				dyn_mem_modrm(r,1,base,save_info[sct].mem_disp);
++				gen_create_jump(save_info[sct].return_pos);
++				SaveInfo & slow=save_info[used_save_info];
++				slow=save_info[sct];
++				slow.type=mem_slow;
++				slow.branch_pos=miss;
++				slow.branch_pos2=unaligned;
++				save_info[sct].noflagslot=false;
++				used_save_info++;
++				break;
++			}
++			case link_stub:
++				decode.block->link[save_info[sct].link_index].stub=entry;
++				gen_save_host_direct(&cache.block.running,(Bit32u)decode.block);
++				gen_create_jump(link_blocks[save_info[sct].link_index].cache.start);
++				break;
+ 			case fpu_restore:
+ 				dyn_loadstate(&save_info[sct].state);
+ 				gen_load_host(&dyn_dh_fpu.state_used,DREG(TMPB),4);
+@@ -472,108 +639,12 @@ static void dyn_write_word_release(DynReg * addr,DynReg * val,bool dword) {
+ 
+ #else
+ 
+-static void dyn_read_intro(DynReg * addr,bool release_addr=true) {
+-	gen_protectflags();
+-
+-	if (addr->genreg) {
+-		// addr already in a register
+-		Bit8u reg_idx=(Bit8u)addr->genreg->index;
+-		x86gen.regs[X86_REG_ECX]->Clear();
+-		if (reg_idx!=1) {
+-			cache_addw(0xc88b+(reg_idx<<8));	//Mov ecx,reg
+-		}
+-		x86gen.regs[X86_REG_EAX]->Clear();
+-		if (release_addr) gen_releasereg(addr);
+-	} else {
+-		// addr still in memory, directly move into ecx
+-		x86gen.regs[X86_REG_EAX]->Clear();
+-		x86gen.regs[X86_REG_ECX]->Clear();
+-		cache_addw(0x0d8b);		//Mov ecx,[data]
+-		cache_addd((Bit32u)addr->data);
+-	}
+-	x86gen.regs[X86_REG_EDX]->Clear();
+-
+-	cache_addw(0xc18b);		// mov eax,ecx
+-}
+-
+ bool mem_readb_checked_dcx86(PhysPt address) {
+ 	return get_tlb_readhandler(address)->readb_checked(address, (Bit8u*)(&core_dyn.readdata));
+ }
+ 
+-static void dyn_read_byte(DynReg * addr,DynReg * dst,Bitu high) {
+-	dyn_read_intro(addr,false);
+-
+-	cache_addw(0xe8c1);		// shr eax,0x0c
+-	cache_addb(0x0c);
+-	cache_addw(0x048b);		// mov eax,paging.tlb.read[eax*TYPE Bit32u]
+-	cache_addb(0x85);
+-	cache_addd((Bit32u)(&paging.tlb.read[0]));
+-	cache_addw(0xc085);		// test eax,eax
+-	Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-
+-	cache_addw(0x048a);		// mov al,[eax+ecx]
+-	cache_addb(0x08);
+-
+-	Bit8u* jmp_loc=gen_create_jump();
+-	gen_fill_branch(je_loc);
+-	cache_addb(0x51);		// push ecx
+-	cache_addb(0xe8);
+-	cache_addd(((Bit32u)&mem_readb_checked_dcx86) - (Bit32u)cache.pos-4);
+-	cache_addw(0xc483);		// add esp,4
+-	cache_addb(0x04);
+-	cache_addw(0x012c);		// sub al,1
+-
+-	dyn_check_bool_exception_ne();
+-
+-	cache_addw(0x058a);		//mov al,[]
+-	cache_addd((Bit32u)(&core_dyn.readdata));
+-
+-	gen_fill_jump(jmp_loc);
+-
+-	x86gen.regs[X86_REG_EAX]->notusable=true;
+-	GenReg * genreg=FindDynReg(dst);
+-	x86gen.regs[X86_REG_EAX]->notusable=false;
+-	cache_addw(0xc08a+(genreg->index<<11)+(high?0x2000:0));
+-	dst->flags|=DYNFLG_CHANGED;
+-}
+-
+-static void dyn_read_byte_release(DynReg * addr,DynReg * dst,Bitu high) {
+-	dyn_read_intro(addr);
+-
+-	cache_addw(0xe8c1);		// shr eax,0x0c
+-	cache_addb(0x0c);
+-	cache_addw(0x048b);		// mov eax,paging.tlb.read[eax*TYPE Bit32u]
+-	cache_addb(0x85);
+-	cache_addd((Bit32u)(&paging.tlb.read[0]));
+-	cache_addw(0xc085);		// test eax,eax
+-	Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-
+-	cache_addw(0x048a);		// mov al,[eax+ecx]
+-	cache_addb(0x08);
+-
+-	Bit8u* jmp_loc=gen_create_jump();
+-	gen_fill_branch(je_loc);
+-	cache_addb(0x51);		// push ecx
+-	cache_addb(0xe8);
+-	cache_addd(((Bit32u)&mem_readb_checked_dcx86) - (Bit32u)cache.pos-4);
+-	cache_addw(0xc483);		// add esp,4
+-	cache_addb(0x04);
+-	cache_addw(0x012c);		// sub al,1
+-
+-	dyn_check_bool_exception_ne();
+-
+-	cache_addw(0x058a);		//mov al,[]
+-	cache_addd((Bit32u)(&core_dyn.readdata));
+-
+-	gen_fill_jump(jmp_loc);
+-
+-	x86gen.regs[X86_REG_EAX]->notusable=true;
+-	GenReg * genreg=FindDynReg(dst);
+-	x86gen.regs[X86_REG_EAX]->notusable=false;
+-	cache_addw(0xc08a+(genreg->index<<11)+(high?0x2000:0));
+-	dst->flags|=DYNFLG_CHANGED;
++bool mem_readw_checked_dcx86(PhysPt address) {
++	return mem_readw_checked(address, (Bit16u*)(&core_dyn.readdata));
+ }
+ 
+ bool mem_readd_checked_dcx86(PhysPt address) {
+@@ -588,356 +659,635 @@ bool mem_readd_checked_dcx86(PhysPt address) {
+ 	} else return mem_unalignedreadd_checked(address, &core_dyn.readdata);
+ }
+ 
+-static void dyn_read_word(DynReg * addr,DynReg * dst,bool dword) {
+-	if (dword) {
+-		dyn_read_intro(addr,false);
+-
+-		cache_addw(0xe8d1);		// shr eax,0x1
+-		Bit8u* jb_loc1=gen_create_branch(BR_B);
+-		cache_addw(0xe8d1);		// shr eax,0x1
+-		Bit8u* jb_loc2=gen_create_branch(BR_B);
+-		cache_addw(0xe8c1);		// shr eax,0x0a
+-		cache_addb(0x0a);
+-		cache_addw(0x048b);		// mov eax,paging.tlb.read[eax*TYPE Bit32u]
+-		cache_addb(0x85);
+-		cache_addd((Bit32u)(&paging.tlb.read[0]));
+-		cache_addw(0xc085);		// test eax,eax
+-		Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-		GenReg * genreg=FindDynReg(dst,true);
+-
+-		cache_addw(0x048b+(genreg->index <<(8+3)));		// mov dest,[eax+ecx]
+-		cache_addb(0x08);
+-
+-		Bit8u* jmp_loc=gen_create_jump();
+-		gen_fill_branch(jb_loc1);
+-		gen_fill_branch(jb_loc2);
+-		gen_fill_branch(je_loc);
+-		cache_addb(0x51);		// push ecx
+-		cache_addb(0xe8);
+-		cache_addd(((Bit32u)&mem_readd_checked_dcx86) - (Bit32u)cache.pos-4);
+-		cache_addw(0xc483);		// add esp,4
+-		cache_addb(0x04);
+-		cache_addw(0x012c);		// sub al,1
++#if defined(__GNUC__) && !defined(_WIN32)
++// Itanium C++ ABI: a pointer to a virtual member holds 1 + its vtable offset
++#define DYN_HANDLER_VCALL
++template <typename F> static Bit32u dyn_vtable_offset(F f) {
++	union { F f; Bit32u w[sizeof(F)/sizeof(Bit32u)]; } u;
++	u.f=f;
++	return u.w[0]-1;
++}
+ 
+-		dyn_check_bool_exception_ne();
++static Bit32u dyn_handler_offset(DynMemOp op) {
++	switch (op) {
++	case dmo_readb: return dyn_vtable_offset(&PageHandler::readb_checked);
++	case dmo_readw: return dyn_vtable_offset(&PageHandler::readw_checked);
++	case dmo_readd: return dyn_vtable_offset(&PageHandler::readd_checked);
++	case dmo_writeb: return dyn_vtable_offset(&PageHandler::writeb_checked);
++	case dmo_writew: return dyn_vtable_offset(&PageHandler::writew_checked);
++	default: return dyn_vtable_offset(&PageHandler::writed_checked);
++	}
++}
++#endif
+ 
+-		gen_mov_host(&core_dyn.readdata,dst,4);
+-		dst->flags|=DYNFLG_CHANGED;
++// record an out of line slow path, emitted by dyn_fill_blocks, returning behind the fast access
++// base+disp of an access without address register, recorded for its slow path
++static Bit8u dyn_mem_base;
++static Bits dyn_mem_disp;
+ 
+-		gen_fill_jump(jmp_loc);
+-	} else {
+-		gen_protectflags();
+-		gen_call_function((void *)&mem_readw_checked,"%Dd%Id",addr,&core_dyn.readdata);
+-		dyn_check_bool_exception_al();
+-		gen_mov_host(&core_dyn.readdata,dst,2);
++// modrm/sib/disp of [index+base+disp] with base or index 0xff for none, ecx is 1
++static void dyn_mem_modrm(Bit8u reg,Bit8u base,Bit8u index,Bits disp) {
++	if (base==0xff && index==0xff) {
++		cache_addb(0x05+(reg<<3));
++		cache_addd((Bit32u)disp);
++		return;
++	}
++	if (base==0xff) {
++		base=index;
++		index=0xff;
+ 	}
++	// register numbers are encodings here, ebp as base needs a displacement, esp a sib
++	Bit8u mod=(!disp && base!=5) ? 0x00 : ((disp>=-128 && disp<=127) ? 0x40 : 0x80);
++	if (index==0xff && base!=4) cache_addb(mod+(reg<<3)+base);
++	else {
++		cache_addb(mod+(reg<<3)+0x04);
++		cache_addb((index==0xff ? 0x20 : (index<<3))+base);
++	}
++	if (mod==0x40) cache_addb((Bit8u)disp);
++	else if (mod==0x80) cache_addd((Bit32u)disp);
+ }
+ 
+-static void dyn_read_word_release(DynReg * addr,DynReg * dst,bool dword) {
+-	if (dword) {
+-		dyn_read_intro(addr);
+-
+-		cache_addw(0xe8d1);		// shr eax,0x1
+-		Bit8u* jb_loc1=gen_create_branch(BR_B);
+-		cache_addw(0xe8d1);		// shr eax,0x1
+-		Bit8u* jb_loc2=gen_create_branch(BR_B);
+-		cache_addw(0xe8c1);		// shr eax,0x0a
+-		cache_addb(0x0a);
+-		cache_addw(0x048b);		// mov eax,paging.tlb.read[eax*TYPE Bit32u]
+-		cache_addb(0x85);
+-		cache_addd((Bit32u)(&paging.tlb.read[0]));
+-		cache_addw(0xc085);		// test eax,eax
+-		Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-		GenReg * genreg=FindDynReg(dst,true);
+-
+-		cache_addw(0x048b+(genreg->index <<(8+3)));		// mov dest,[eax+ecx]
+-		cache_addb(0x08);
+-
+-		Bit8u* jmp_loc=gen_create_jump();
+-		gen_fill_branch(jb_loc1);
+-		gen_fill_branch(jb_loc2);
+-		gen_fill_branch(je_loc);
+-		cache_addb(0x51);		// push ecx
+-		cache_addb(0xe8);
+-		cache_addd(((Bit32u)&mem_readd_checked_dcx86) - (Bit32u)cache.pos-4);
+-		cache_addw(0xc483);		// add esp,4
+-		cache_addb(0x04);
+-		cache_addw(0x012c);		// sub al,1
++// slow path address to ecx, the register or lea ecx,[base+disp]
++static void dyn_slow_addr_ecx(Bit8u addr,Bit8u base,Bits disp) {
++	if (addr!=0xff) {
++		cache_addw(0xc88b+(addr<<8));	// mov ecx,addr
++		return;
++	}
++	cache_addb(0x8d);
++	dyn_mem_modrm(1,base,0xff,disp);
++}
+ 
+-		dyn_check_bool_exception_ne();
++static void dyn_slow_push_addr(Bit8u addr,Bit8u base,Bits disp) {
++	if (addr!=0xff) cache_addb(0x50+addr);	// push addr
++	else {
++		dyn_slow_addr_ecx(addr,base,disp);
++		cache_addb(0x51);		// push ecx
++	}
++}
+ 
+-		gen_mov_host(&core_dyn.readdata,dst,4);
+-		dst->flags|=DYNFLG_CHANGED;
++static void dyn_mem_slow(DynMemOp op,Bit8u reg,Bit8u addr,Bit8u * miss,Bit8u * unaligned) {
++	save_info[used_save_info].type=mem_slow;
++	save_info[used_save_info].mem_op=op;
++	save_info[used_save_info].mem_reg=reg;
++	save_info[used_save_info].mem_addr=addr;
++	save_info[used_save_info].mem_base=dyn_mem_base;
++	save_info[used_save_info].mem_disp=dyn_mem_disp;
++	save_info[used_save_info].branch_pos=miss;
++	save_info[used_save_info].branch_pos2=unaligned;
++	save_info[used_save_info].return_pos=cache.pos;
++	dyn_savestate(&save_info[used_save_info].state);
++	if (!decode.cycles) decode.cycles++;
++	save_info[used_save_info].cycles=decode.cycles;
++	save_info[used_save_info].eip_change=decode.op_start-decode.code_start;
++	if (!cpu.code.big) save_info[used_save_info].eip_change&=0xffff;
++	used_save_info++;
++}
+ 
+-		gen_fill_jump(jmp_loc);
++// C helper including the unaligned case, address in reg addr
++static void dyn_mem_slow_call(DynMemOp op,Bit8u reg,Bit8u addr,Bit8u base,Bits disp) {
++	void * func;
++	switch (op) {
++	case dmo_readb: func=(void*)&mem_readb_checked_dcx86; break;
++	case dmo_readw: func=(void*)&mem_readw_checked_dcx86; break;
++	case dmo_readd: func=(void*)&mem_readd_checked_dcx86; break;
++	case dmo_writeb: func=(void*)&mem_writeb_checked; break;
++	case dmo_writew: func=(void*)&mem_writew_checked; break;
++	default: func=(void*)&mem_writed_checked; break;
++	}
++	if (op==dmo_writeb) {
++		cache_addw(0xb60f);		// movzx ecx,reg8
++		cache_addb(0xc8+reg);
++		cache_addb(0x51);		// push ecx
++	} else if (op>=dmo_writeb) cache_addb(0x50+reg);	// push reg
++	dyn_slow_push_addr(addr,base,disp);
++	cache_addb(0xe8);			// call func
++	cache_addd((Bit32u)func-(Bit32u)cache.pos-4);
++	cache_addw(0xc483);			// add esp,4/8
++	cache_addb(op>=dmo_writeb?8:4);
++}
++
++#if defined(DYN_HANDLER_VCALL)
++// direct virtual call of the page handler
++static void dyn_mem_slow_vcall(DynMemOp op,Bit8u reg,Bit8u addr,Bit8u base,Bits disp) {
++	if (op==dmo_writed) cache_addb(0x50+reg);	// push reg
++	else if (op>=dmo_writeb) {
++		cache_addw(op==dmo_writeb?0xb60f:0xb70f);	// movzx ecx,reg8/reg16
++		cache_addb(0xc8+reg);
++		cache_addb(0x51);		// push ecx
+ 	} else {
+-		gen_protectflags();
+-		gen_call_function((void *)&mem_readw_checked,"%Ddr%Id",addr,&core_dyn.readdata);
+-		dyn_check_bool_exception_al();
+-		gen_mov_host(&core_dyn.readdata,dst,2);
++		cache_addb(0x68);		// push &core_dyn.readdata
++		cache_addd((Bit32u)(&core_dyn.readdata));
+ 	}
++	dyn_slow_push_addr(addr,base,disp);
++	if (addr!=0xff) cache_addw(0xc88b+(addr<<8));	// mov ecx,addr
++	cache_addw(0xe9c1);			// shr ecx,12
++	cache_addb(0x0c);
++	cache_addw(0x0c8b);			// mov ecx,paging.tlb.read/writehandler[ecx*4]
++	cache_addb(0x8d);
++	cache_addd(op>=dmo_writeb?(Bit32u)(&paging.tlb.writehandler[0]):(Bit32u)(&paging.tlb.readhandler[0]));
++	cache_addb(0x51);			// push ecx
++	cache_addw(0x098b);			// mov ecx,[ecx]
++	cache_addw(0x91ff);			// call [ecx+offset]
++	cache_addd(dyn_handler_offset(op));
++	cache_addw(0xc483);			// add esp,12
++	cache_addb(12);
+ }
++#endif
+ 
+-static void dyn_write_intro(DynReg * addr,bool release_addr=true) {
+-	gen_protectflags();
+-
+-	if (addr->genreg) {
+-		// addr in a register
+-		Bit8u reg_idx_addr=(Bit8u)addr->genreg->index;
+-
+-		x86gen.regs[X86_REG_EAX]->Clear();
+-		x86gen.regs[X86_REG_EAX]->notusable=true;
+-		x86gen.regs[X86_REG_ECX]->Clear();
+-		x86gen.regs[X86_REG_ECX]->notusable=true;
+-
+-		if (reg_idx_addr) {
+-			// addr!=eax
+-			cache_addb(0x8b);		//Mov eax,reg
+-			cache_addb(0xc0+reg_idx_addr);
++// x87 operation on the temporary, loaded or stored by the unchecked helper
++static void dyn_fill_fpu_slow(Bitu sct) {
++	bool store=save_info[sct].mem_op==dmo_fpu_store;
++	if (save_info[sct].branch_pos2) gen_fill_branch_long(save_info[sct].branch_pos2);
++	gen_fill_branch_long(save_info[sct].branch_pos);
++	save_info[sct].noflagslot=false;
++	cache_addw(0x5250);			// push eax; push edx
++	if (store) {
++		cache_addb(save_info[sct].fpu_opcode);	// op [temp]
++		cache_addb(0x05|(save_info[sct].fpu_reg<<3));
++		cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++	}
++	dyn_slow_push_addr(save_info[sct].mem_addr,save_info[sct].mem_base,save_info[sct].mem_disp);
++	cache_addb(0xe8);			// call helper
++	cache_addd((Bit32u)save_info[sct].fpu_func-(Bit32u)cache.pos-4);
++	cache_addw(0xc483);			// add esp,4
++	cache_addb(0x04);
++	if (!store) {
++		cache_addb(save_info[sct].fpu_opcode);	// op [temp]
++		cache_addb(0x05|(save_info[sct].fpu_reg<<3));
++		cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++	}
++	cache_addw(0x585a);			// pop edx; pop eax
++	gen_create_jump(save_info[sct].return_pos);
++}
++
++static void dyn_fill_mem_slow(Bitu sct) {
++	DynMemOp op=save_info[sct].mem_op;
++	Bit8u reg=save_info[sct].mem_reg;
++	Bit8u addr=save_info[sct].mem_addr;
++	Bit8u base=save_info[sct].mem_base;
++	Bits disp=save_info[sct].mem_disp;
++	Bit8u * done=0;
++	if (op>=dmo_fpu_load) {
++		dyn_fill_fpu_slow(sct);
++		return;
++	}
++	// eax and edx stay live across the access, ecx is the scratch register
++	if (save_info[sct].branch_pos2) {
++		gen_fill_branch_long(save_info[sct].branch_pos2);
++		cache_addw(0x5250);		// push eax; push edx
++		dyn_mem_slow_call(op,reg,addr,base,disp);
++#if defined(DYN_HANDLER_VCALL)
++		cache_addb(0xeb);		// jmp short check
++		done=cache.pos;
++		cache_addb(0);
++#endif
++	}
++	gen_fill_branch_long(save_info[sct].branch_pos);
++	if (op==dmo_writeb || (op==dmo_writew && reg<4)) {
++		// unchained VGA plane write of unmodified data as direct store
++		dyn_slow_addr_ecx(addr,base,disp);
++		cache_addw(0x0d2b);				// sub ecx,[vga_direct.start]
++		cache_addd((Bit32u)&vga_direct.start);
++		if (op==dmo_writew) cache_addb(0x41);	// inc ecx
++		cache_addw(0x0d3b);				// cmp ecx,[vga_direct.size]
++		cache_addd((Bit32u)&vga_direct.size);
++		Bit8u * novga=gen_create_branch(BR_NB);
++		cache_addw(0xe1c1);				// shl ecx,2
++		cache_addb(0x02);
++		cache_addw(0x0d03);				// add ecx,[vga_direct.base]
++		cache_addd((Bit32u)&vga_direct.base);
++		if (op==dmo_writeb) {
++			cache_addb(0x88);			// mov [ecx],reg8
++			cache_addb(0x01+(reg<<3));
++		} else {
++			cache_addb(0x88);			// mov [ecx-4],reg8 low
++			cache_addb(0x41+(reg<<3));
++			cache_addb(0xfc);
++			cache_addb(0x88);			// mov [ecx],reg8 high
++			cache_addb(0x01+((reg+4)<<3));
+ 		}
+-		if (release_addr) gen_releasereg(addr);
+-	} else {
+-		// addr still in memory, directly move into eax
+-		x86gen.regs[X86_REG_EAX]->Clear();
+-		x86gen.regs[X86_REG_EAX]->notusable=true;
+-		x86gen.regs[X86_REG_ECX]->Clear();
+-		x86gen.regs[X86_REG_ECX]->notusable=true;
+-		cache_addb(0xa1);		//Mov eax,[data]
+-		cache_addd((Bit32u)addr->data);
++		gen_create_jump(save_info[sct].return_pos);
++		gen_fill_branch(novga);
+ 	}
+-
+-	cache_addw(0xc88b);		// mov ecx,eax
++#if defined(DYN_HANDLER_VCALL)
++	cache_addw(0x5250);			// push eax; push edx
++	dyn_mem_slow_vcall(op,reg,addr,base,disp);
++	if (done) *done=(Bit8u)(cache.pos-done-1);
++#else
++	if (!save_info[sct].branch_pos2) {
++		cache_addw(0x5250);		// push eax; push edx
++		dyn_mem_slow_call(op,reg,addr,base,disp);
++	}
++#endif
++	cache_addw(0xc88b);			// mov ecx,eax
++	cache_addw(0x585a);			// pop edx; pop eax
++	cache_addw(0xc984);			// test cl,cl
++	save_info[used_save_info].branch_pos=gen_create_branch_long(BR_NZ);
++	save_info[used_save_info].state=save_info[sct].state;
++	save_info[used_save_info].cycles=save_info[sct].cycles;
++	save_info[used_save_info].eip_change=save_info[sct].eip_change;
++	save_info[used_save_info].type=db_exception;
++	save_info[used_save_info].noflagslot=save_info[sct].noflagslot;
++	save_info[sct].noflagslot=false;
++	used_save_info++;
++	if (op<dmo_writeb) {
++		if (op==dmo_readw) cache_addb(0x66);
++		cache_addb(op==dmo_readb?0x8a:0x8b);	// mov reg,[core_dyn.readdata]
++		cache_addb(0x05+(reg<<3));
++		cache_addd((Bit32u)(&core_dyn.readdata));
++	}
++	gen_create_jump(save_info[sct].return_pos);
+ }
+ 
+-static void dyn_write_byte(DynReg * addr,DynReg * val,bool high) {
+-	dyn_write_intro(addr,false);
++// ecx is the only scratch register, the address stays in its register
++static GenReg * dyn_mem_addr(DynReg * addr) {
++	gen_protectflags();
++	x86gen.regs[X86_REG_ECX]->Clear();
++	x86gen.regs[X86_REG_ECX]->notusable=true;
++	return FindDynReg(addr);
++}
+ 
+-	GenReg * genreg=FindDynReg(val);
++static Bit8u * dyn_mem_fast(Bitu size,bool write,Bit8u addr,Bit8u ** unaligned) {
++	*unaligned=0;
++	if (size>1) {
++		if (addr<4) {
++			cache_addw(0xc0f6+(addr<<8));	// test addr8,size-1
++			cache_addb((Bit8u)(size-1));
++		} else {
++			cache_addw(0xc0f7+(addr<<8));	// test addr,size-1
++			cache_addd(size-1);
++		}
++		*unaligned=gen_create_branch_long(BR_NZ);
++	}
++	cache_addw(0xc88b+(addr<<8));	// mov ecx,addr
+ 	cache_addw(0xe9c1);		// shr ecx,0x0c
+ 	cache_addb(0x0c);
+-	cache_addw(0x0c8b);		// mov ecx,paging.tlb.read[ecx*TYPE Bit32u]
++	cache_addw(0x0c8b);		// mov ecx,paging.tlb.read/write[ecx*4]
+ 	cache_addb(0x8d);
+-	cache_addd((Bit32u)(&paging.tlb.write[0]));
++	cache_addd(write?(Bit32u)(&paging.tlb.write[0]):(Bit32u)(&paging.tlb.read[0]));
+ 	cache_addw(0xc985);		// test ecx,ecx
+-	Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-	cache_addw(0x0488+(genreg->index<<11)+(high?0x2000:0));		// mov [eax+ecx],reg
+-	cache_addb(0x08);
+-
+-	Bit8u* jmp_loc=gen_create_jump();
+-	gen_fill_branch(je_loc);
+-
+-	if (GCC_UNLIKELY(high)) cache_addw(0xe086+((genreg->index+(genreg->index<<3))<<8));
+-	cache_addb(0x52);	// push edx
+-	cache_addb(0x50+genreg->index);
+-	cache_addb(0x50);	// push eax
+-	if (GCC_UNLIKELY(high)) cache_addw(0xe086+((genreg->index+(genreg->index<<3))<<8));
+-	cache_addb(0xe8);
+-	cache_addd(((Bit32u)&mem_writeb_checked) - (Bit32u)cache.pos-4);
+-	cache_addw(0xc483);		// add esp,8
+-	cache_addb(0x08);
+-	cache_addw(0x012c);		// sub al,1
+-	cache_addb(0x5a);		// pop edx
+-
+-	// Restore registers to be used again
+-	x86gen.regs[X86_REG_EAX]->notusable=false;
+-	x86gen.regs[X86_REG_ECX]->notusable=false;
+-
+-	dyn_check_bool_exception_ne();
+-
+-	gen_fill_jump(jmp_loc);
++	return gen_create_branch_long(BR_Z);
+ }
+ 
+-static void dyn_write_byte_release(DynReg * addr,DynReg * val,bool high) {
+-	dyn_write_intro(addr);
++static void dyn_mem_access(Bit8u opcode,Bitu size,Bit8u reg,Bit8u addr) {
++	if (size==2) cache_addb(0x66);
++	cache_addb(opcode);
++	cache_addb(0x04+(reg<<3));		// [ecx+addr]
++	cache_addb((addr<<3)+1);
++}
+ 
+-	GenReg * genreg=FindDynReg(val);
++// access at a pending base+disp effective address: lea ecx,[base+disp] for the TLB
++// lookup and [ecx+base+disp] for the access, no address register is needed
++static Bit8u dyn_mem_addr_ea(void) {
++	gen_ea_pending=false;
++	gen_protectflags();
++	x86gen.regs[X86_REG_ECX]->Clear();
++	x86gen.regs[X86_REG_ECX]->notusable=true;
++	Bit8u base=decode.ea_base ? (Bit8u)FindDynReg(decode.ea_base)->index : 0xff;
++	dyn_mem_base=base;
++	dyn_mem_disp=decode.ea_disp;
++	return base;
++}
++
++static Bit8u * dyn_mem_fast_ea(Bitu size,bool write,Bit8u base,Bit8u ** unaligned) {
++	cache_addb(0x8d);		// lea ecx,[base+disp]
++	dyn_mem_modrm(1,base,0xff,decode.ea_disp);
++	*unaligned=0;
++	if (size>1) {
++		cache_addw(0xc1f6);		// test cl,size-1
++		cache_addb((Bit8u)(size-1));
++		*unaligned=gen_create_branch_long(BR_NZ);
++	}
+ 	cache_addw(0xe9c1);		// shr ecx,0x0c
+ 	cache_addb(0x0c);
+-	cache_addw(0x0c8b);		// mov ecx,paging.tlb.read[ecx*TYPE Bit32u]
++	cache_addw(0x0c8b);		// mov ecx,paging.tlb.read/write[ecx*4]
+ 	cache_addb(0x8d);
+-	cache_addd((Bit32u)(&paging.tlb.write[0]));
++	cache_addd(write?(Bit32u)(&paging.tlb.write[0]):(Bit32u)(&paging.tlb.read[0]));
+ 	cache_addw(0xc985);		// test ecx,ecx
+-	Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-	cache_addw(0x0488+(genreg->index<<11)+(high?0x2000:0));		// mov [eax+ecx],reg
+-	cache_addb(0x08);
+-
+-	Bit8u* jmp_loc=gen_create_jump();
+-	gen_fill_branch(je_loc);
+-
+-	cache_addb(0x52);	// push edx
+-	if (GCC_UNLIKELY(high)) cache_addw(0xe086+((genreg->index+(genreg->index<<3))<<8));
+-	cache_addb(0x50+genreg->index);
+-	cache_addb(0x50);	// push eax
+-	if (GCC_UNLIKELY(high)) cache_addw(0xe086+((genreg->index+(genreg->index<<3))<<8));
+-	cache_addb(0xe8);
+-	cache_addd(((Bit32u)&mem_writeb_checked) - (Bit32u)cache.pos-4);
+-	cache_addw(0xc483);		// add esp,8
+-	cache_addb(0x08);
+-	cache_addw(0x012c);		// sub al,1
+-	cache_addb(0x5a);		// pop edx
+-
+-	// Restore registers to be used again
+-	x86gen.regs[X86_REG_EAX]->notusable=false;
++	return gen_create_branch_long(BR_Z);
++}
++
++// a constant address on a page directly mapped at translation compares its TLB entry
++// with that value and is accessed at the host address, no lookup chain or alignment check
++static bool dyn_mem_abs(Bitu size,bool write,Bit32u & host) {
++	if (decode.ea_base) return false;
++	PhysPt addr=(PhysPt)decode.ea_disp;
++	if ((addr&0xfff)+size>0x1000) return false;
++	HostPt * entry=write ? &paging.tlb.write[addr>>12] : &paging.tlb.read[addr>>12];
++	if (!*entry) return false;
++	host=(Bit32u)(*entry+addr);
++	cache_addw(0x3d81);		// cmp dword [entry],value
++	cache_addd((Bit32u)entry);
++	cache_addd((Bit32u)*entry);
++	return true;
++}
++
++static void dyn_mem_access_abs(Bit8u opcode,Bitu size,Bit8u reg,Bit32u host) {
++	if (size==2) cache_addb(0x66);
++	cache_addb(opcode);
++	cache_addb(0x05+(reg<<3));		// [host]
++	cache_addd(host);
++}
++
++static void dyn_mem_access_ea(Bit8u opcode,Bitu size,Bit8u reg,Bit8u base) {
++	if (size==2) cache_addb(0x66);
++	cache_addb(opcode);
++	dyn_mem_modrm(reg,X86_REG_ECX,base,decode.ea_disp);	// [ecx+base+disp]
++}
++
++static void dyn_read_common(DynReg * addr,DynReg * dst,Bitu size,Bitu high,bool release_addr) {
++	if (addr==DREG(EA) && gen_ea_pending) {
++		Bit8u base=dyn_mem_addr_ea(),* unaligned=0,* miss;
++		GenReg * dr=FindDynReg(dst,size==4 && dst!=decode.ea_base);
++		Bit8u r=(Bit8u)(dr->index+(high?4:0));
++		Bit32u host;
++		if (dyn_mem_abs(size,false,host)) {
++			miss=gen_create_branch_long(BR_NZ);
++			dyn_mem_access_abs(size==1?0x8a:0x8b,size,r,host);
++		} else {
++			miss=dyn_mem_fast_ea(size,false,base,&unaligned);
++			dyn_mem_access_ea(size==1?0x8a:0x8b,size,r,base);
++		}
++		x86gen.regs[X86_REG_ECX]->notusable=false;
++		dyn_mem_slow(size==1?dmo_readb:(size==2?dmo_readw:dmo_readd),r,0xff,miss,unaligned);
++		dst->flags|=DYNFLG_CHANGED;
++		if (decode.ea_keep && dst!=decode.ea_base) gen_ea_pending=true;
++		return;
++	}
++	dyn_mem_base=0xff;
++	GenReg * ar=dyn_mem_addr(addr);
++	GenReg * dr=FindDynReg(dst,size==4);
++	Bit8u a=(Bit8u)ar->index, r=(Bit8u)(dr->index+(high?4:0));
++	Bit8u * unaligned;
++	Bit8u * miss=dyn_mem_fast(size,false,a,&unaligned);
++	dyn_mem_access(size==1?0x8a:0x8b,size,r,a);	// mov reg,[ecx+addr]
+ 	x86gen.regs[X86_REG_ECX]->notusable=false;
++	dyn_mem_slow(size==1?dmo_readb:(size==2?dmo_readw:dmo_readd),r,a,miss,unaligned);
++	dst->flags|=DYNFLG_CHANGED;
++	if (release_addr && addr!=dst) gen_releasereg(addr);
++}
++
++// the address of a write is in the VGA direct window with the register values at translation
++static bool dyn_vga_hint(void) {
++	if (!vga_direct.start) return false;
++	Bit32u a=(decode.ea_base ? *(Bit32u *)decode.ea_base->data : 0)+(Bit32u)decode.ea_disp;
++	return a-vga_direct.start<0x10000;
++}
++
++// VGA direct store inline, the TLB path out of line
++static void dyn_write_vga_first(Bitu size,Bit8u r,Bit8u base) {
++	cache_addb(0x8d);					// lea ecx,[base+disp]
++	dyn_mem_modrm(1,base,0xff,decode.ea_disp);
++	cache_addw(0x0d2b);					// sub ecx,[vga_direct.start]
++	cache_addd((Bit32u)&vga_direct.start);
++	if (size==2) cache_addb(0x41);		// inc ecx
++	cache_addw(0x0d3b);					// cmp ecx,[vga_direct.size]
++	cache_addd((Bit32u)&vga_direct.size);
++	save_info[used_save_info].branch_pos=gen_create_branch_long(BR_NB);
++	cache_addw(0xe1c1);					// shl ecx,2
++	cache_addb(0x02);
++	cache_addw(0x0d03);					// add ecx,[vga_direct.base]
++	cache_addd((Bit32u)&vga_direct.base);
++	if (size==1) {
++		cache_addb(0x88);				// mov [ecx],reg8
++		cache_addb(0x01+(r<<3));
++	} else {
++		cache_addb(0x88);				// mov [ecx-4],reg8 low
++		cache_addb(0x41+(r<<3));
++		cache_addb(0xfc);
++		cache_addb(0x88);				// mov [ecx],reg8 high
++		cache_addb(0x01+((r+4)<<3));
++	}
++	x86gen.regs[X86_REG_ECX]->notusable=false;
++	save_info[used_save_info].type=mem_vga;
++	save_info[used_save_info].mem_op=size==1 ? dmo_writeb : dmo_writew;
++	save_info[used_save_info].mem_reg=r;
++	save_info[used_save_info].mem_addr=0xff;
++	save_info[used_save_info].mem_base=base;
++	save_info[used_save_info].mem_disp=decode.ea_disp;
++	save_info[used_save_info].branch_pos2=0;
++	save_info[used_save_info].return_pos=cache.pos;
++	dyn_savestate(&save_info[used_save_info].state);
++	if (!decode.cycles) decode.cycles++;
++	save_info[used_save_info].cycles=decode.cycles;
++	save_info[used_save_info].eip_change=decode.op_start-decode.code_start;
++	if (!cpu.code.big) save_info[used_save_info].eip_change&=0xffff;
++	used_save_info++;
++}
+ 
+-	dyn_check_bool_exception_ne();
++static void dyn_write_common(DynReg * addr,DynReg * val,Bitu size,bool high,bool release_addr) {
++	if (addr==DREG(EA) && gen_ea_pending) {
++		Bit8u base=dyn_mem_addr_ea(),* unaligned=0,* miss;
++		GenReg * vr=FindDynReg(val);
++		Bit8u r=(Bit8u)(vr->index+(high?4:0));
++		if ((size==1 || (size==2 && r<4)) && dyn_vga_hint()) {
++			dyn_write_vga_first(size,r,base);
++			decode.ea_keep=false;
++			return;
++		}
++		Bit32u host;
++		if (dyn_mem_abs(size,true,host)) {
++			miss=gen_create_branch_long(BR_NZ);
++			dyn_mem_access_abs(size==1?0x88:0x89,size,r,host);
++		} else {
++			miss=dyn_mem_fast_ea(size,true,base,&unaligned);
++			dyn_mem_access_ea(size==1?0x88:0x89,size,r,base);
++		}
++		x86gen.regs[X86_REG_ECX]->notusable=false;
++		dyn_mem_slow(size==1?dmo_writeb:(size==2?dmo_writew:dmo_writed),r,0xff,miss,unaligned);
++		decode.ea_keep=false;
++		return;
++	}
++	dyn_mem_base=0xff;
++	GenReg * ar=dyn_mem_addr(addr);
++	GenReg * vr=FindDynReg(val);
++	Bit8u a=(Bit8u)ar->index, r=(Bit8u)(vr->index+(high?4:0));
++	Bit8u * unaligned;
++	Bit8u * miss=dyn_mem_fast(size,true,a,&unaligned);
++	dyn_mem_access(size==1?0x88:0x89,size,r,a);	// mov [ecx+addr],reg
++	x86gen.regs[X86_REG_ECX]->notusable=false;
++	dyn_mem_slow(size==1?dmo_writeb:(size==2?dmo_writew:dmo_writed),r,a,miss,unaligned);
++	if (release_addr && addr!=val) gen_releasereg(addr);
++}
+ 
+-	gen_fill_jump(jmp_loc);
++static void dyn_read_byte(DynReg * addr,DynReg * dst,Bitu high) {
++	dyn_read_common(addr,dst,1,high,false);
+ }
+ 
+-static void dyn_write_word(DynReg * addr,DynReg * val,bool dword) {
+-	if (dword) {
+-		dyn_write_intro(addr,false);
+-
+-		GenReg * genreg=FindDynReg(val);
+-		cache_addw(0xe9d1);		// shr ecx,0x1
+-		Bit8u* jb_loc1=gen_create_branch(BR_B);
+-		cache_addw(0xe9d1);		// shr ecx,0x1
+-		Bit8u* jb_loc2=gen_create_branch(BR_B);
+-		cache_addw(0xe9c1);		// shr ecx,0x0a
+-		cache_addb(0x0a);
+-		cache_addw(0x0c8b);		// mov ecx,paging.tlb.read[ecx*TYPE Bit32u]
+-		cache_addb(0x8d);
+-		cache_addd((Bit32u)(&paging.tlb.write[0]));
+-		cache_addw(0xc985);		// test ecx,ecx
+-		Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-		cache_addw(0x0489+(genreg->index <<(8+3)));		// mov [eax+ecx],reg
+-		cache_addb(0x08);
+-
+-		Bit8u* jmp_loc=gen_create_jump();
+-		gen_fill_branch(jb_loc1);
+-		gen_fill_branch(jb_loc2);
+-		gen_fill_branch(je_loc);
+-
+-		cache_addb(0x52);	// push edx
+-		cache_addb(0x50+genreg->index);
+-		cache_addb(0x50);	// push eax
+-		cache_addb(0xe8);
+-		cache_addd(((Bit32u)&mem_writed_checked) - (Bit32u)cache.pos-4);
+-		cache_addw(0xc483);		// add esp,8
+-		cache_addb(0x08);
+-		cache_addw(0x012c);		// sub al,1
+-		cache_addb(0x5a);		// pop edx
+-
+-		// Restore registers to be used again
+-		x86gen.regs[X86_REG_EAX]->notusable=false;
+-		x86gen.regs[X86_REG_ECX]->notusable=false;
++static void dyn_read_byte_release(DynReg * addr,DynReg * dst,Bitu high) {
++	dyn_read_common(addr,dst,1,high,true);
++}
+ 
+-		dyn_check_bool_exception_ne();
++static void dyn_read_word(DynReg * addr,DynReg * dst,bool dword) {
++	dyn_read_common(addr,dst,dword?4:2,0,false);
++}
+ 
+-		gen_fill_jump(jmp_loc);
+-	} else {
+-		gen_protectflags();
+-		gen_call_function((void *)&mem_writew_checked,"%Dd%Dd",addr,val);
+-		dyn_check_bool_exception_al();
+-	}
++static void dyn_read_word_release(DynReg * addr,DynReg * dst,bool dword) {
++	dyn_read_common(addr,dst,dword?4:2,0,true);
+ }
+ 
+-static void dyn_write_word_release(DynReg * addr,DynReg * val,bool dword) {
+-	if (dword) {
+-		dyn_write_intro(addr);
+-
+-		GenReg * genreg=FindDynReg(val);
+-		cache_addw(0xe9d1);		// shr ecx,0x1
+-		Bit8u* jb_loc1=gen_create_branch(BR_B);
+-		cache_addw(0xe9d1);		// shr ecx,0x1
+-		Bit8u* jb_loc2=gen_create_branch(BR_B);
+-		cache_addw(0xe9c1);		// shr ecx,0x0a
+-		cache_addb(0x0a);
+-		cache_addw(0x0c8b);		// mov ecx,paging.tlb.read[ecx*TYPE Bit32u]
+-		cache_addb(0x8d);
+-		cache_addd((Bit32u)(&paging.tlb.write[0]));
+-		cache_addw(0xc985);		// test ecx,ecx
+-		Bit8u* je_loc=gen_create_branch(BR_Z);
+-
+-		cache_addw(0x0489+(genreg->index <<(8+3)));		// mov [eax+ecx],reg
+-		cache_addb(0x08);
+-
+-		Bit8u* jmp_loc=gen_create_jump();
+-		gen_fill_branch(jb_loc1);
+-		gen_fill_branch(jb_loc2);
+-		gen_fill_branch(je_loc);
+-
+-		cache_addb(0x52);	// push edx
+-		cache_addb(0x50+genreg->index);
+-		cache_addb(0x50);	// push eax
+-		cache_addb(0xe8);
+-		cache_addd(((Bit32u)&mem_writed_checked) - (Bit32u)cache.pos-4);
+-		cache_addw(0xc483);		// add esp,8
+-		cache_addb(0x08);
+-		cache_addw(0x012c);		// sub al,1
+-		cache_addb(0x5a);		// pop edx
+-
+-		// Restore registers to be used again
+-		x86gen.regs[X86_REG_EAX]->notusable=false;
+-		x86gen.regs[X86_REG_ECX]->notusable=false;
++static void dyn_write_byte(DynReg * addr,DynReg * val,bool high) {
++	dyn_write_common(addr,val,1,high,false);
++}
+ 
+-		dyn_check_bool_exception_ne();
++static void dyn_write_byte_release(DynReg * addr,DynReg * val,bool high) {
++	dyn_write_common(addr,val,1,high,true);
++}
+ 
+-		gen_fill_jump(jmp_loc);
+-	} else {
+-		gen_protectflags();
+-		gen_call_function((void *)&mem_writew_checked,"%Ddr%Dd",addr,val);
+-		dyn_check_bool_exception_al();
+-	}
++static void dyn_write_word(DynReg * addr,DynReg * val,bool dword) {
++	dyn_write_common(addr,val,dword?4:2,false,false);
++}
++
++static void dyn_write_word_release(DynReg * addr,DynReg * val,bool dword) {
++	dyn_write_common(addr,val,dword?4:2,false,true);
+ }
+ 
+ #endif
+ 
+ 
+-static void dyn_push_unchecked(DynReg * dynreg) {
++// exit before the instruction if a value differs from the one assumed at translation
++static void dyn_const_guard(void * data,Bit32u value) {
+ 	gen_protectflags();
+-	gen_lea(DREG(STACK),DREG(ESP),0,0,decode.big_op?(-4):(-2));
+-	gen_dop_word_var(DOP_AND,true,DREG(STACK),&cpu.stack.mask);
+-	gen_dop_word_var(DOP_AND,true,DREG(ESP),&cpu.stack.notmask);
+-	gen_dop_word(DOP_OR,true,DREG(ESP),DREG(STACK));
+-	gen_dop_word(DOP_ADD,true,DREG(STACK),DREG(SS));
+-	if (decode.big_op) {
+-		gen_call_function((void *)&mem_writed,"%Drd%Dd",DREG(STACK),dynreg);
+-	} else {
+-		//Can just push the whole 32-bit word as operand
+-		gen_call_function((void *)&mem_writew,"%Drd%Dd",DREG(STACK),dynreg);
++	cache_addw(0x3d81);		// cmp dword [data],imm32
++	cache_addd((Bit32u)data);
++	cache_addd(value);
++	save_info[used_save_info].branch_pos=gen_create_branch_long(BR_NZ);
++	dyn_savestate(&save_info[used_save_info].state);
++	save_info[used_save_info].cycles=decode.cycles;
++	save_info[used_save_info].eip_change=decode.op_start-decode.code_start;
++	if (!cpu.code.big) save_info[used_save_info].eip_change&=0xffff;
++	save_info[used_save_info].type=seg_guard;
++	used_save_info++;
++}
++
++// the segment base at translation as constant added to imm, checked once per block before its
++// first use; 0 is returned instead of the base register
++static DynReg * dyn_segbase(DynReg * seg,Bits & imm,bool direct=false) {
++	Bitu bit=1<<(seg-&DynRegs[G_ES]);
++	if (!decode.stackconst || (decode.seg_loaded & bit)) return seg;
++	// in 16-bit code only constant offsets into ds and ss, es and others are reloaded often
++	if (!decode.segconst && !(direct && (seg==DREG(DS) || seg==DREG(SS)))) return seg;
++	Bit32u base=*(Bit32u *)seg->data;
++	if (!(decode.seg_guarded & bit)) {
++		decode.seg_guarded|=bit;
++		dyn_const_guard(seg->data,base);
++	}
++	imm+=(Bit32s)base;
++	return 0;
++}
++
++// the stack mask at translation as constant, checked like the segment bases
++static bool dyn_stackmask(Bit32u & mask) {
++	if (!decode.stackconst || (decode.seg_loaded & (1<<ss))) return false;
++	mask=(Bit32u)cpu.stack.mask;
++	if (mask!=0xffff && mask!=0xffffffff) return false;
++	if (!(decode.seg_guarded & 0x40)) {
++		decode.seg_guarded|=0x40;
++		dyn_const_guard(&cpu.stack.mask,mask);
++	}
++	return true;
++}
++
++// 16-bit lea of a register, the upper half and the flags are kept
++static void dyn_lea16(DynReg * dr,Bits imm) {
++	GenReg * gr=FindDynReg(dr);
++	cache_addw(0x8d66);
++	cache_addb(0x40+(gr->index<<3)+gr->index);
++	cache_addb((Bit8u)imm);
++	dr->flags|=DYNFLG_CHANGED;
++}
++
++// the stack slot at esp+disp as pending base+disp address, 32-bit stack with constant base
++static bool dyn_stack_pending(Bits disp) {
++	DynReg * sb=dyn_segbase(DREG(SS),disp);
++	if (sb) return false;
++	gen_releasereg(DREG(EA));
++	decode.ea_base=DREG(ESP);
++	decode.ea_disp=disp;
++	decode.ea_keep=false;
++	gen_ea_pending=true;
++	return true;
++}
++
++// effective address of a constant offset, a constant address stays pending if used once
++static void dyn_ea_direct(DynReg * seg,Bits off,bool defer,bool keep=false) {
++	DynReg * sb=dyn_segbase(seg,off,true);
++	if (!sb && defer) {
++		gen_releasereg(DREG(EA));
++		decode.ea_base=0;
++		decode.ea_disp=off;
++		decode.ea_keep=keep;
++		gen_ea_pending=true;
++		return;
+ 	}
++	gen_lea(DREG(EA),sb,0,0,off);
++}
++
++static void dyn_lea_seg(DynReg * ddr,DynReg * src,DynReg * seg,Bits imm) {
++	DynReg * sb=dyn_segbase(seg,imm);
++	if (!src) gen_lea(ddr,sb,0,0,imm);
++	else gen_lea(ddr,src,sb,0,imm);
+ }
+ 
+ static void dyn_push(DynReg * dynreg) {
++	Bit32u mask;
++	Bits size=decode.big_op ? 4 : 2;
++	if (!(DREG(EA))->genreg && dyn_stackmask(mask)) {
++		if (mask==0xffffffff) {
++			if (dyn_stack_pending(-size)) {
++				dyn_write_word_release(DREG(EA),dynreg,decode.big_op);
++				gen_lea(DREG(ESP),DREG(ESP),0,0,-size);
++				return;
++			}
++		} else {
++			// 16-bit stack, esp changes after the write as it may fault
++			gen_lea(DREG(STACK),DREG(ESP),0,0,-size);
++			gen_extend_word(false,DREG(STACK),DREG(STACK));
++			dyn_lea_seg(DREG(STACK),DREG(STACK),DREG(SS),0);
++			dyn_write_word_release(DREG(STACK),dynreg,decode.big_op);
++			dyn_lea16(DREG(ESP),-size);
++			return;
++		}
++	}
+ 	gen_protectflags();
+ 	gen_lea(DREG(STACK),DREG(ESP),0,0,decode.big_op?(-4):(-2));
+ 	gen_dop_word(DOP_MOV,true,DREG(NEWESP),DREG(ESP));
+ 	gen_dop_word_var(DOP_AND,true,DREG(STACK),&cpu.stack.mask);
+ 	gen_dop_word_var(DOP_AND,true,DREG(NEWESP),&cpu.stack.notmask);
+ 	gen_dop_word(DOP_OR,true,DREG(NEWESP),DREG(STACK));
+-	gen_dop_word(DOP_ADD,true,DREG(STACK),DREG(SS));
+-	if (decode.big_op) {
+-		gen_call_function((void *)&mem_writed_checked,"%Drd%Dd",DREG(STACK),dynreg);
+-	} else {
+-		//Can just push the whole 32-bit word as operand
+-		gen_call_function((void *)&mem_writew_checked,"%Drd%Dd",DREG(STACK),dynreg);
+-	}
+-	dyn_check_bool_exception_al();
++	dyn_lea_seg(DREG(STACK),DREG(STACK),DREG(SS),0);
++	// inline TLB path, checks the exception itself
++	dyn_write_word_release(DREG(STACK),dynreg,decode.big_op);
+ 	/* everything was ok, change register now */
+ 	gen_dop_word(DOP_MOV,true,DREG(ESP),DREG(NEWESP));
+ 	gen_releasereg(DREG(NEWESP));
+ }
+ 
+ static void dyn_pop(DynReg * dynreg,bool checked=true) {
++	Bit32u mask;
++	Bits size=decode.big_op ? 4 : 2;
++	if (checked && !(DREG(EA))->genreg && dyn_stackmask(mask)) {
++		if (mask==0xffffffff) {
++			if (dyn_stack_pending(0)) {
++				dyn_read_word_release(DREG(EA),dynreg,decode.big_op);
++				if (dynreg!=DREG(ESP)) gen_lea(DREG(ESP),DREG(ESP),0,0,size);
++				return;
++			}
++		} else {
++			gen_extend_word(false,DREG(STACK),DREG(ESP));
++			dyn_lea_seg(DREG(STACK),DREG(STACK),DREG(SS),0);
++			dyn_read_word_release(DREG(STACK),dynreg,decode.big_op);
++			if (dynreg!=DREG(ESP)) dyn_lea16(DREG(ESP),size);
++			return;
++		}
++	}
+ 	gen_protectflags();
+ 	gen_dop_word(DOP_MOV,true,DREG(STACK),DREG(ESP));
+ 	gen_dop_word_var(DOP_AND,true,DREG(STACK),&cpu.stack.mask);
+-	gen_dop_word(DOP_ADD,true,DREG(STACK),DREG(SS));
++	dyn_lea_seg(DREG(STACK),DREG(STACK),DREG(SS),0);
+ 	if (checked) {
+-		if (decode.big_op) {
+-			gen_call_function((void *)&mem_readd_checked,"%Drd%Id",DREG(STACK),&core_dyn.readdata);
+-		} else {
+-			gen_call_function((void *)&mem_readw_checked,"%Drd%Id",DREG(STACK),&core_dyn.readdata);
+-		}
+-		dyn_check_bool_exception_al();
+-		gen_mov_host(&core_dyn.readdata,dynreg,decode.big_op?4:2);
++		// inline TLB path, checks the exception itself
++		dyn_read_word_release(DREG(STACK),dynreg,decode.big_op);
+ 	} else {
+ 		if (decode.big_op) {
+ 			gen_call_function((void *)&mem_readd,"%Rd%Drd",dynreg,DREG(STACK));
+@@ -960,7 +1310,15 @@ static INLINE void dyn_get_modrm(void) {
+ 	decode.modrm.rm=(decode.modrm.val & 7);
+ }
+ 
++static void dyn_ea_materialize(void) {
++	gen_ea_pending=false;
++	gen_lea(DREG(EA),decode.ea_base,0,0,decode.ea_disp);
++}
++
+ static void dyn_fill_ea(bool addseg=true, DynReg * reg_ea=DREG(EA)) {
++	bool defer=decode.ea_defer,keep=decode.ea_keep_req;
++	decode.ea_defer=decode.ea_keep_req=false;
++	decode.ea_keep=false;
+ 	DynReg * segbase;
+ 	if (!decode.big_addr) {
+ 		Bits imm;
+@@ -1000,8 +1358,14 @@ static void dyn_fill_ea(bool addseg=true, DynReg * reg_ea=DREG(EA)) {
+ 		case 6:/* imm/BP */
+ 			if (!decode.modrm.mod) {
+ 				imm=decode_fetchw();
+-                gen_dop_word_imm(DOP_MOV,true,reg_ea,imm);
+ 				segbase=DREG(DS);
++				// constant offset, the segment base is added with the same lea
++				if (addseg) {
++					if (reg_ea==DREG(EA)) dyn_ea_direct(decode.segprefix ? decode.segprefix : segbase,imm,defer,keep);
++					else dyn_lea_seg(reg_ea,0,decode.segprefix ? decode.segprefix : segbase,imm);
++					return;
++				}
++				gen_dop_word_imm(DOP_MOV,true,reg_ea,imm);
+ 				goto skip_extend_word;
+ 			} else {
+ 				gen_lea(reg_ea,DREG(EBP),0,0,imm);
+@@ -1016,9 +1380,7 @@ static void dyn_fill_ea(bool addseg=true, DynReg * reg_ea=DREG(EA)) {
+ 		}
+ 		gen_extend_word(false,reg_ea,extend_src);
+ skip_extend_word:
+-		if (addseg) {
+-			gen_lea(reg_ea,reg_ea,decode.segprefix ? decode.segprefix : segbase,0,0);
+-		}
++		if (addseg) dyn_lea_seg(reg_ea,reg_ea,decode.segprefix ? decode.segprefix : segbase,0);
+ 	} else {
+ 		Bits imm=0;
+ 		DynReg * base=0;DynReg * scaled=0;Bitu scale=0;
+@@ -1055,7 +1417,7 @@ skip_extend_word:
+ 							} else {
+ 								DynReg** seg = decode.segprefix ? &decode.segprefix : &segbase;
+ 								gen_lea(DREG(EA),DREG(EA),scaled,scale,0);
+-								gen_lea(reg_ea,DREG(EA),*seg,0,0);
++								dyn_lea_seg(reg_ea,DREG(EA),*seg,0);
+ 							}
+ 							return;
+ 						}
+@@ -1090,14 +1452,14 @@ skip_extend_word:
+ 					DynReg** seg = decode.segprefix ? &decode.segprefix : &segbase;
+ 					if (!base) {
+ 						gen_lea(DREG(EA),DREG(EA),scaled,scale,0);
+-						gen_lea(reg_ea,DREG(EA),*seg,0,0);
++						dyn_lea_seg(reg_ea,DREG(EA),*seg,0);
+ 					} else if (!scaled) {
+-						gen_lea(DREG(EA),DREG(EA),*seg,0,0);
++						dyn_lea_seg(DREG(EA),DREG(EA),*seg,0);
+ 						gen_lea(reg_ea,DREG(EA),base,0,0);
+ 					} else {
+ 						gen_lea(DREG(EA),DREG(EA),scaled,scale,0);
+ 						gen_lea(DREG(EA),DREG(EA),base,0,0);
+-						gen_lea(reg_ea,DREG(EA),decode.segprefix ? decode.segprefix : segbase,0,0);
++						dyn_lea_seg(reg_ea,DREG(EA),*seg,0);
+ 					}
+ 				}
+ 				return;
+@@ -1111,11 +1473,21 @@ skip_extend_word:
+ 			gen_lea(reg_ea,base,scaled,scale,imm);
+ 		} else {
+ 			DynReg** seg = decode.segprefix ? &decode.segprefix : &segbase;
+-			if (!base) gen_lea(reg_ea,*seg,scaled,scale,imm);
+-			else if (!scaled) gen_lea(reg_ea,base,*seg,0,imm);
++			DynReg * sb=dyn_segbase(*seg,imm);
++			if (defer && !sb && !scaled && reg_ea==DREG(EA)) {
++				gen_releasereg(DREG(EA));
++				decode.ea_base=base;
++				decode.ea_disp=imm;
++				decode.ea_keep=keep;
++				gen_ea_pending=true;
++				return;
++			}
++			if (!base) gen_lea(reg_ea,sb,scaled,scale,imm);
++			else if (!scaled) gen_lea(reg_ea,base,sb,0,imm);
++			else if (!sb) gen_lea(reg_ea,base,scaled,scale,imm);
+ 			else {
+ 				gen_lea(DREG(EA),base,scaled,scale,imm);
+-				gen_lea(reg_ea,DREG(EA),decode.segprefix ? decode.segprefix : segbase,0,0);
++				gen_lea(reg_ea,DREG(EA),sb,0,0);
+ 			}
+ 		}
+ 	}
+@@ -1152,10 +1524,22 @@ static void dyn_dop_byte_imm(DualOps op,DynReg * dr1,Bit8u di1) {
+ #include "string.h"
+ 
+ 
++// effective address used once by the access following right after, it may stay base+disp
++static void dyn_fill_ea_once(void) {
++	decode.ea_defer=true;
++	dyn_fill_ea();
++}
++
++// effective address of a read and a write back, the instruction leaves the base unchanged
++static void dyn_fill_ea_rmw(void) {
++	decode.ea_defer=decode.ea_keep_req=true;
++	dyn_fill_ea();
++}
++
+ static void dyn_dop_ebgb(DualOps op) {
+ 	dyn_get_modrm();DynReg * rm_reg=&DynRegs[decode.modrm.reg&3];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_rmw();
+ 		if ((op<=DOP_TEST) && (op!=DOP_ADC && op!=DOP_SBB)) set_skipflags(true);
+ 		dyn_read_byte(DREG(EA),DREG(TMPB),false);
+ 		if (op<=DOP_TEST) {
+@@ -1179,7 +1563,7 @@ static void dyn_dop_ebgb(DualOps op) {
+ static void dyn_dop_gbeb(DualOps op) {
+ 	dyn_get_modrm();DynReg * rm_reg=&DynRegs[decode.modrm.reg&3];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		if ((op<=DOP_TEST) && (op!=DOP_ADC && op!=DOP_SBB)) set_skipflags(true);
+ 		dyn_read_byte_release(DREG(EA),DREG(TMPB),false);
+ 		if (op<=DOP_TEST) {
+@@ -1200,9 +1584,11 @@ static void dyn_dop_gbeb(DualOps op) {
+ static void dyn_mov_ebib(void) {
+ 	dyn_get_modrm();
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
+-		gen_call_write(DREG(EA),decode_fetchb(),1);
+-		dyn_check_bool_exception_al();
++		dyn_fill_ea_once();
++		// through a register for the inline write path
++		gen_dop_byte_imm(DOP_MOV,DREG(TMPB),0,decode_fetchb());
++		dyn_write_byte_release(DREG(EA),DREG(TMPB),false);
++		gen_releasereg(DREG(TMPB));
+ 	} else {
+ 		gen_dop_byte_imm(DOP_MOV,&DynRegs[decode.modrm.rm&3],decode.modrm.rm&4,decode_fetchb());
+ 	}
+@@ -1212,7 +1598,7 @@ static void dyn_mov_ebgb(void) {
+ 	dyn_get_modrm();
+ 	DynReg * rm_reg=&DynRegs[decode.modrm.reg&3];Bitu rm_regi=decode.modrm.reg&4;
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		dyn_write_byte_release(DREG(EA),rm_reg,rm_regi==4);
+ 	} else {
+ 		gen_dop_byte(DOP_MOV,&DynRegs[decode.modrm.rm&3],decode.modrm.rm&4,rm_reg,rm_regi);
+@@ -1223,7 +1609,7 @@ static void dyn_mov_gbeb(void) {
+ 	dyn_get_modrm();
+ 	DynReg * rm_reg=&DynRegs[decode.modrm.reg&3];Bitu rm_regi=decode.modrm.reg&4;
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		dyn_read_byte_release(DREG(EA),rm_reg,rm_regi);
+ 	} else {
+ 		gen_dop_byte(DOP_MOV,rm_reg,rm_regi,&DynRegs[decode.modrm.rm&3],decode.modrm.rm&4);
+@@ -1234,7 +1620,7 @@ static void dyn_dop_evgv(DualOps op) {
+ 	dyn_get_modrm();
+ 	DynReg * rm_reg=&DynRegs[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_rmw();
+ 		if ((op<=DOP_TEST) && (op!=DOP_ADC && op!=DOP_SBB)) set_skipflags(true);
+ 		dyn_read_word(DREG(EA),DREG(TMPW),decode.big_op);
+ 		if (op<=DOP_TEST) {
+@@ -1258,7 +1644,7 @@ static void dyn_imul_gvev(Bitu immsize) {
+ 	dyn_get_modrm();DynReg * src;
+ 	DynReg * rm_reg=&DynRegs[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();dyn_read_word_release(DREG(EA),DREG(TMPW),decode.big_op);
++		dyn_fill_ea_once();dyn_read_word_release(DREG(EA),DREG(TMPW),decode.big_op);
+ 		src=DREG(TMPW);
+ 	} else {
+ 		src=&DynRegs[decode.modrm.rm];
+@@ -1277,7 +1663,7 @@ static void dyn_dop_gvev(DualOps op) {
+ 	dyn_get_modrm();
+ 	DynReg * rm_reg=&DynRegs[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		if ((op<=DOP_TEST) && (op!=DOP_ADC && op!=DOP_SBB)) set_skipflags(true);
+ 		dyn_read_word_release(DREG(EA),DREG(TMPW),decode.big_op);
+ 		if (op<=DOP_TEST) {
+@@ -1299,7 +1685,7 @@ static void dyn_mov_evgv(void) {
+ 	dyn_get_modrm();
+ 	DynReg * rm_reg=&DynRegs[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		dyn_write_word_release(DREG(EA),rm_reg,decode.big_op);
+ 	} else {
+ 		gen_dop_word(DOP_MOV,decode.big_op,&DynRegs[decode.modrm.rm],rm_reg);
+@@ -1310,7 +1696,7 @@ static void dyn_mov_gvev(void) {
+ 	dyn_get_modrm();
+ 	DynReg * rm_reg=&DynRegs[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		dyn_read_word_release(DREG(EA),rm_reg,decode.big_op);
+ 	} else {
+ 		gen_dop_word(DOP_MOV,decode.big_op,rm_reg,&DynRegs[decode.modrm.rm]);
+@@ -1319,9 +1705,11 @@ static void dyn_mov_gvev(void) {
+ static void dyn_mov_eviv(void) {
+ 	dyn_get_modrm();
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
+-		gen_call_write(DREG(EA),decode.big_op ? decode_fetchd() : decode_fetchw(),decode.big_op?4:2);
+-		dyn_check_bool_exception_al();
++		dyn_fill_ea_once();
++		// through a register for the inline write path
++		gen_dop_word_imm(DOP_MOV,decode.big_op,DREG(TMPW),decode.big_op ? decode_fetchd() : decode_fetchw());
++		dyn_write_word_release(DREG(EA),DREG(TMPW),decode.big_op);
++		gen_releasereg(DREG(TMPW));
+ 	} else {
+ 		gen_dop_word_imm(DOP_MOV,decode.big_op,&DynRegs[decode.modrm.rm],decode.big_op ? decode_fetchd() : decode_fetchw());
+ 	}
+@@ -1330,7 +1718,7 @@ static void dyn_mov_eviv(void) {
+ static void dyn_mov_ev_gb(bool sign) {
+ 	dyn_get_modrm();DynReg * rm_reg=&DynRegs[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		dyn_read_byte_release(DREG(EA),DREG(TMPB),false);
+ 		gen_extend_byte(sign,decode.big_op,rm_reg,DREG(TMPB),0);
+ 		gen_releasereg(DREG(TMPB));
+@@ -1346,7 +1734,7 @@ static void dyn_mov_ev_gw(bool sign) {
+ 	}
+ 	dyn_get_modrm();DynReg * rm_reg=&DynRegs[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_once();
+ 		dyn_read_word_release(DREG(EA),DREG(TMPW),false);
+ 		gen_extend_word(sign,rm_reg,DREG(TMPW));
+ 		gen_releasereg(DREG(TMPW));
+@@ -1425,9 +1813,16 @@ static void dyn_dshift_ev_gv(bool left,bool immediate) {
+ 		dyn_fill_ea();ea_reg=DREG(TMPW);
+ 		dyn_read_word(DREG(EA),DREG(TMPW),decode.big_op);
+ 	} else ea_reg=&DynRegs[decode.modrm.rm];
+-	gen_needflags();
+-	if (immediate) gen_dshift_imm(decode.big_op,left,ea_reg,rm_reg,decode_fetchb());
+-	else gen_dshift_cl(decode.big_op,left,ea_reg,rm_reg,DREG(ECX));
++	if (immediate) {
++		Bit8u imm=decode_fetchb();
++		// a nonzero count defines all flags the shift does not leave undefined
++		if (imm&0x1f) gen_discardflags();
++		else gen_needflags();
++		gen_dshift_imm(decode.big_op,left,ea_reg,rm_reg,imm);
++	} else {
++		gen_needflags();
++		gen_dshift_cl(decode.big_op,left,ea_reg,rm_reg,DREG(ECX));
++	}
+ 	if (decode.modrm.mod<3) {
+ 		dyn_write_word_release(DREG(EA),DREG(TMPW),decode.big_op);
+ 		gen_releasereg(DREG(TMPW));
+@@ -1435,12 +1830,74 @@ static void dyn_dshift_ev_gv(bool left,bool immediate) {
+ }
+ 
+ 
++// SETcc Eb with the host instruction on the guest flags
++static void dyn_setcc(BranchTypes cc) {
++	dyn_get_modrm();
++	if (decode.modrm.mod<3) {
++		dyn_fill_ea_once();
++		gen_needflags();
++		GenReg * gr=FindDynReg(DREG(TMPB),true);
++		cache_addw(0x900f+(cc<<8));		// setcc tmp8
++		cache_addb(0xc0+gr->index);
++		(DREG(TMPB))->flags|=DYNFLG_CHANGED;
++		dyn_write_byte_release(DREG(EA),DREG(TMPB),false);
++		gen_releasereg(DREG(TMPB));
++	} else {
++		DynReg * dr=&DynRegs[decode.modrm.rm&3];
++		gen_needflags();
++		GenReg * gr=FindDynReg(dr);
++		cache_addw(0x900f+(cc<<8));		// setcc reg8
++		cache_addb(0xc0+gr->index+((decode.modrm.rm&4)?4:0));
++		dr->flags|=DYNFLG_CHANGED;
++	}
++}
++
++// BT/BTS/BTR/BTC Ev,Gv (host opcode 0F A3/AB/B3/BB), a memory operand is
++// addressed by the signed bit offset in whole words/dwords
++static void dyn_btx_ev_gv(Bit8u host_op) {
++	dyn_get_modrm();
++	DynReg * rm_reg=&DynRegs[decode.modrm.reg];
++	bool modify=host_op!=0xa3;
++	DynReg * dst;
++	if (decode.modrm.mod<3) {
++		dyn_fill_ea();
++		gen_protectflags();
++		if (decode.big_op) gen_dop_word(DOP_MOV,true,DREG(TMPW),rm_reg);
++		else gen_extend_word(true,DREG(TMPW),rm_reg);
++		gen_shift_word_imm(7,true,DREG(TMPW),3);		// sar tmp,3
++		gen_dop_word_imm(DOP_AND,true,DREG(TMPW),decode.big_op ? ~3 : ~1);
++		gen_dop_word(DOP_ADD,true,DREG(EA),DREG(TMPW));
++		dyn_read_word(DREG(EA),DREG(TMPW),decode.big_op);
++		dst=DREG(TMPW);
++	} else dst=&DynRegs[decode.modrm.rm];
++	GenReg * gs=FindDynReg(rm_reg);
++	GenReg * gd=FindDynReg(dst);
++	gen_needflags();
++	if (!decode.big_op) cache_addb(0x66);
++	cache_addw(0x000f+(host_op<<8));		// btx dst,src
++	cache_addb(0xc0+(gs->index<<3)+gd->index);
++	if (modify) dst->flags|=DYNFLG_CHANGED;
++	if (decode.modrm.mod<3) {
++		if (modify) dyn_write_word_release(DREG(EA),DREG(TMPW),decode.big_op);
++		else gen_releasereg(DREG(EA));
++		gen_releasereg(DREG(TMPW));
++	}
++}
++
++// SAHF/LAHF on host AH with the guest flags in the host flags
++static void dyn_ahf(bool store) {
++	gen_needflags();
++	ForceDynReg(x86gen.regs[X86_REG_EAX],DREG(EAX));
++	cache_addb(store ? 0x9e : 0x9f);
++	if (!store) (DREG(EAX))->flags|=DYNFLG_CHANGED;
++}
++
+ static DualOps grp1_table[8]={DOP_ADD,DOP_OR,DOP_ADC,DOP_SBB,DOP_AND,DOP_SUB,DOP_XOR,DOP_CMP};
+ static void dyn_grp1_eb_ib(void) {
+ 	dyn_get_modrm();
+ 	DualOps op=grp1_table[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_rmw();
+ 		if ((op<=DOP_TEST) && (op!=DOP_ADC && op!=DOP_SBB)) set_skipflags(true);
+ 		dyn_read_byte(DREG(EA),DREG(TMPB),false);
+ 		if (op<=DOP_TEST) {
+@@ -1464,7 +1921,7 @@ static void dyn_grp1_ev_ivx(bool withbyte) {
+ 	dyn_get_modrm();
+ 	DualOps op=grp1_table[decode.modrm.reg];
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();
++		dyn_fill_ea_rmw();
+ 		if ((op<=DOP_TEST) && (op!=DOP_ADC && op!=DOP_SBB)) set_skipflags(true);
+ 		dyn_read_word(DREG(EA),DREG(TMPW),decode.big_op);
+ 		if (op<=DOP_TEST) {
+@@ -1499,7 +1956,7 @@ enum grp2_types {
+ static void dyn_grp2_eb(grp2_types type) {
+ 	dyn_get_modrm();DynReg * src;Bit8u src_i;
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();dyn_read_byte(DREG(EA),DREG(TMPB),false);
++		dyn_fill_ea_rmw();dyn_read_byte(DREG(EA),DREG(TMPB),false);
+ 		src=DREG(TMPB);
+ 		src_i=0;
+ 	} else {
+@@ -1537,7 +1994,7 @@ static void dyn_grp2_eb(grp2_types type) {
+ static void dyn_grp2_ev(grp2_types type) {
+ 	dyn_get_modrm();DynReg * src;
+ 	if (decode.modrm.mod<3) {
+-		dyn_fill_ea();dyn_read_word(DREG(EA),DREG(TMPW),decode.big_op);
++		dyn_fill_ea_rmw();dyn_read_word(DREG(EA),DREG(TMPW),decode.big_op);
+ 		src=DREG(TMPW);
+ 	} else {
+ 		src=&DynRegs[decode.modrm.rm];
+@@ -1679,6 +2136,7 @@ static void dyn_mov_ev_seg(void) {
+ }
+ 
+ static void dyn_load_seg(SegNames seg,DynReg * src) {
++	decode.seg_loaded|=1<<seg;
+ 	gen_call_function((void *)&CPU_SetSegGeneral,"%Rd%Id%Drw",DREG(TMPB),seg,src);
+ 	dyn_check_bool_exception(DREG(TMPB));
+ 	gen_releasereg(DREG(TMPB));
+@@ -1719,6 +2177,7 @@ static void dyn_push_seg(SegNames seg) {
+ }
+ 
+ static void dyn_pop_seg(SegNames seg) {
++	decode.seg_loaded|=1<<seg;
+ 	gen_releasereg(DREG(ESP));
+ 	gen_call_function((void *)&CPU_PopSeg,"%Rd%Id%Id",DREG(TMPB),seg,decode.big_op);
+ 	dyn_check_bool_exception(DREG(TMPB));
+@@ -1731,7 +2190,11 @@ static void dyn_pop_ev(void) {
+ 	dyn_pop(DREG(TMPW));
+ 	dyn_get_modrm();
+ 	if (decode.modrm.mod<3) {
++		// esp has changed already, a failing segment check could not restart the instruction
++		bool segconst=decode.segconst;
++		decode.segconst=false;
+ 		dyn_fill_ea();
++		decode.segconst=segconst;
+ //		dyn_write_word_release(DREG(EA),DREG(TMPW),decode.big_op);
+ 		if (decode.big_op) gen_call_function((void *)&mem_writed_inline,"%Ddr%Dd",DREG(EA),DREG(TMPW));
+ 		else gen_call_function((void *)&mem_writew_inline,"%Ddr%Dd",DREG(EA),DREG(TMPW));
+@@ -1766,11 +2229,37 @@ static void dyn_segprefix(SegNames seg) {
+ 	decode.segprefix=&DynRegs[G_ES+seg];
+ }
+ 
++#if !defined(WIN32)
++// symbols of the generated blocks for perf, enabled by DOSBOX_PERF_MAP
++static void dyn_perf_map(CacheBlock * block) {
++	static FILE * map=NULL;
++	static bool checked=false;
++	if (!checked) {
++		checked=true;
++		if (getenv("DOSBOX_PERF_MAP")) {
++			char name[64];
++			snprintf(name,sizeof(name),"/tmp/perf-%d.map",(int)getpid());
++			map=fopen(name,"w");
++			if (map) setvbuf(map,NULL,_IOLBF,0);
++		}
++	}
++	if (map) fprintf(map,"%lx %lx dynx86_%08x\n",(unsigned long)block->cache.start,
++		(unsigned long)block->cache.size,(unsigned int)decode.code_start);
++}
++#endif
++
++static void dyn_cover_scanned(void);
++
+ static void dyn_closeblock(void) {
+ 	//Shouldn't create empty block normally but let's do it like this
++	decode.flagscan=false;
+ 	gen_protectflags();
++	dyn_cover_scanned();
+ 	dyn_fill_blocks();
+ 	cache_closeblock();
++#if !defined(WIN32)
++	dyn_perf_map(decode.block);
++#endif
+ }
+ 
+ static void dyn_normal_exit(BlockReturn code) {
+@@ -1782,46 +2271,260 @@ static void dyn_normal_exit(BlockReturn code) {
+ 	dyn_closeblock();
+ }
+ 
++// flags tested by the condition codes of jcc/setcc
++static const Bit16u dyn_cond_flags[8]={FLAG_OF,FLAG_CF,FLAG_ZF,FLAG_CF|FLAG_ZF,FLAG_SF,FLAG_PF,
++	FLAG_SF|FLAG_OF,FLAG_ZF|FLAG_SF|FLAG_OF};
++
++static bool dyn_scan_modrm(PhysPt base,Bitu & idx,bool big_addr,Bitu & reg) {
++	Bitu modrm=mem_readb(base+idx++);
++	Bitu mod=modrm>>6,rm=modrm&7;
++	reg=(modrm>>3)&7;
++	if (mod==3) return true;
++	if (big_addr) {
++		if (rm==4 && mod==0 && (mem_readb(base+idx++)&7)==5) idx+=4;
++		else if (rm==4) idx++;
++		if (mod==0 && rm==5) idx+=4;
++	} else if (mod==0 && rm==6) idx+=2;
++	if (mod==1) idx++;
++	else if (mod==2) idx+=big_addr ? 4 : 2;
++	return false;
++}
++
++enum DynScanKind {dsk_normal,dsk_jcc,dsk_jmp};
++
++// arithmetic flags read and written by the guest instruction at base+idx, false if not known
++static bool dyn_scan_insn(PhysPt base,Bitu & idx,Bitu & rd,Bitu & wr,DynScanKind & kind,Bits & rel,bool & big_op) {
++	bool big_addr=cpu.code.big,rep=false;
++	Bitu op,reg;
++	big_op=cpu.code.big;
++	rd=wr=0;kind=dsk_normal;
++	for (;;) {
++		op=mem_readb(base+idx++);
++		if (op==0x66) big_op=!big_op;
++		else if (op==0x67) big_addr=!big_addr;
++		else if (op==0xf2 || op==0xf3) rep=true;
++		else if (op!=0x26 && op!=0x2e && op!=0x36 && op!=0x3e && op!=0x64 && op!=0x65 && op!=0xf0) break;
++		if (idx>4096-16) return false;
++	}
++	Bitu immv=big_op ? 4 : 2;
++	if (op<0x40 && (op&7)<6) {
++		if ((op&7)<4) dyn_scan_modrm(base,idx,big_addr,reg);
++		else idx+=(op&7)==4 ? 1 : immv;
++		if ((op>>3)==2 || (op>>3)==3) rd=FLAG_CF;	// adc, sbb
++		wr=FMASK_TEST;
++	} else if (op>=0x40 && op<0x50) wr=FMASK_TEST&~FLAG_CF;
++	else if (op>=0x50 && op<0x60) ;
++	else if (op==0x68) idx+=immv;
++	else if (op==0x6a) idx++;
++	else if (op==0x69 || op==0x6b) {
++		dyn_scan_modrm(base,idx,big_addr,reg);
++		idx+=op==0x6b ? 1 : immv;
++		wr=FMASK_TEST;
++	} else if (op>=0x70 && op<0x80) {
++		rd=dyn_cond_flags[(op>>1)&7];
++		rel=(Bit8s)mem_readb(base+idx++);
++		kind=dsk_jcc;
++	} else if (op>=0x80 && op<=0x83) {
++		dyn_scan_modrm(base,idx,big_addr,reg);
++		idx+=op==0x81 ? immv : 1;
++		if (reg==2 || reg==3) rd=FLAG_CF;
++		wr=FMASK_TEST;
++	} else if (op==0x84 || op==0x85) {
++		dyn_scan_modrm(base,idx,big_addr,reg);
++		wr=FMASK_TEST;
++	} else if (op>=0x86 && op<=0x8f) dyn_scan_modrm(base,idx,big_addr,reg);
++	else if (op>=0x90 && op<=0x99) ;
++	else if (op==0x9e) wr=FMASK_TEST&~FLAG_OF;
++	else if (op>=0xa0 && op<=0xa3) idx+=big_addr ? 4 : 2;
++	else if (op==0xa4 || op==0xa5 || (op>=0xaa && op<=0xad)) ;
++	else if (op==0xa6 || op==0xa7 || op==0xae || op==0xaf) {
++		if (!rep) wr=FMASK_TEST;	// repeated with a zero count they keep the flags
++	} else if (op==0xa8 || op==0xa9) {
++		idx+=op==0xa8 ? 1 : immv;
++		wr=FMASK_TEST;
++	} else if (op>=0xb0 && op<0xb8) idx++;
++	else if (op>=0xb8 && op<0xc0) idx+=immv;
++	else if (op==0xc0 || op==0xc1 || (op>=0xd0 && op<=0xd3)) {
++		dyn_scan_modrm(base,idx,big_addr,reg);
++		Bitu count=1;
++		if (op==0xc0 || op==0xc1) count=mem_readb(base+idx++)&0x1f;
++		if (op>=0xd2) count=0;		// by cl, possibly zero
++		if (reg==6) return false;
++		if ((reg==2 || reg==3) && (count || op>=0xd2)) rd=FLAG_CF;
++		if (count) wr=reg<4 ? FLAG_CF|FLAG_OF : FMASK_TEST;
++	} else if (op==0xc6 || op==0xc7) {
++		dyn_scan_modrm(base,idx,big_addr,reg);
++		idx+=op==0xc6 ? 1 : immv;
++	} else if (op>=0xd8 && op<=0xdf) {
++		if (dyn_scan_modrm(base,idx,big_addr,reg) && (op==0xdb || op==0xdf) && (reg==5 || reg==6))
++			wr=FMASK_TEST;		// fcomi/fucomi
++	} else if (op==0xe9) {
++		rel=big_op ? (Bit32s)mem_readd(base+idx) : (Bit16s)mem_readw(base+idx);
++		idx+=immv;
++		kind=dsk_jmp;
++	} else if (op==0xeb) {
++		rel=(Bit8s)mem_readb(base+idx++);
++		kind=dsk_jmp;
++	} else if (op==0xf5) rd=wr=FLAG_CF;
++	else if (op==0xf8 || op==0xf9) wr=FLAG_CF;
++	else if (op==0xfc || op==0xfd) ;
++	else if (op==0xf6 || op==0xf7) {
++		dyn_scan_modrm(base,idx,big_addr,reg);
++		if (reg<2) idx+=op==0xf6 ? 1 : immv;
++		if (reg>=6) return false;
++		if (reg!=2) wr=FMASK_TEST;
++	} else if (op==0xfe || op==0xff) {
++		dyn_scan_modrm(base,idx,big_addr,reg);
++		if (reg<2) wr=FMASK_TEST&~FLAG_CF;
++		else if (op==0xfe || reg!=6) return false;
++	} else if (op==0x0f) {
++		op=mem_readb(base+idx++);
++		if (op>=0x80 && op<0x90) {
++			rd=dyn_cond_flags[(op>>1)&7];
++			rel=big_op ? (Bit32s)mem_readd(base+idx) : (Bit16s)mem_readw(base+idx);
++			idx+=immv;
++			kind=dsk_jcc;
++		} else if (op>=0x90 && op<0xa0) {
++			dyn_scan_modrm(base,idx,big_addr,reg);
++			rd=dyn_cond_flags[(op>>1)&7];
++		} else if (op==0xb6 || op==0xb7 || op==0xbe || op==0xbf) dyn_scan_modrm(base,idx,big_addr,reg);
++		else if (op==0xaf) {
++			dyn_scan_modrm(base,idx,big_addr,reg);
++			wr=FMASK_TEST;
++		} else if (op==0xa4 || op==0xac) {
++			dyn_scan_modrm(base,idx,big_addr,reg);
++			if (mem_readb(base+idx++)&0x1f) wr=FMASK_TEST;
++		} else return false;
++	} else return false;
++	return true;
++}
++
++// true if the flags in left are written before being read by the guest code at target, jumps
++// are followed depth times; the scanned bytes end up covered by the block (decode.scan_end)
++static bool dyn_flags_dead_from(PhysPt target,Bitu left,Bitu depth) {
++	if (decode.active_block!=decode.block || (target>>12)!=decode.page.first) return false;
++	Bitu idx=target&4095;
++	if (idx<decode.block->page.start) return false;
++	PhysPt base=target&~4095;
++	Bitu first=idx;
++	bool dead=false;
++	for (Bitu n=0;n<8;n++) {
++		if (idx>4096-16 || idx>decode.page.index+128) return false;
++		Bitu rd,wr;DynScanKind kind;Bits rel;bool big_op;
++		if (!dyn_scan_insn(base,idx,rd,wr,kind,rel,big_op) || (rd & left)) return false;
++		left&=~wr;
++		if (!left) {dead=true;break;}
++		if (kind!=dsk_normal) {
++			if (!depth) return false;
++			Bitu ip=base+idx-SegPhys(cs)+rel;
++			if (!big_op) ip&=0xffff;
++			if (!dyn_flags_dead_from(SegPhys(cs)+ip,left,depth-1)) return false;
++			if (kind==dsk_jcc && !dyn_flags_dead_from(base+idx,left,depth-1)) return false;
++			dead=true;break;
++		}
++	}
++	if (!dead) return false;
++	// bytes up to here get covered, none may have been modified before
++	if (idx>decode.page.index && decode.page.index<first) first=decode.page.index;
++	if (decode.page.invmap) for (Bitu i=first;i<idx;i++) if (decode.page.invmap[i]) return false;
++	if (idx>decode.scan_end) decode.scan_end=idx;
++	return true;
++}
++
++static bool dyn_flags_dead_at(PhysPt target) {
++	return dyn_flags_dead_from(target,FMASK_TEST,2);
++}
++
++// flags of the instruction being translated that nothing reads any more get a dummy slot
++static bool dyn_flags_dead_now(void) {
++	if (!decode.flagscan || decode.active_block!=decode.block) return false;
++	PhysPt base=decode.op_start&~4095;
++	Bitu idx=decode.op_start&4095;
++	if (idx>4096-16) return false;
++	Bitu rd,wr;DynScanKind kind;Bits rel;bool big_op;
++	if (!dyn_scan_insn(base,idx,rd,wr,kind,rel,big_op) || rd || kind!=dsk_normal) return false;
++	return dyn_flags_dead_at(base+idx);
++}
++
++// cover scanned bytes past the decoded code by the block before it is closed
++static void dyn_cover_scanned(void) {
++	if (decode.active_block!=decode.block || decode.scan_end<=decode.page.index) return;
++	for (;decode.page.index<decode.scan_end;decode.page.index++) decode.page.wmap[decode.page.index]++;
++}
++
++// flags only kept for the next block that are dead there get a dummy stack slot
++static void dyn_protectflags_for(PhysPt target1,PhysPt target2) {
++	if (!x86gen.flagsactive) return;
++	if (dyn_flags_dead_at(target1) && (target2==target1 || dyn_flags_dead_at(target2))) {
++		x86gen.flagsactive=false;
++		x86gen.pushf_pos=0;
++		cache_addb(0x50);		// push eax
++	} else gen_protectflags();
++}
++
++// linear address of the guest code at an eip relative to the next instruction
++static PhysPt dyn_target(Bits eip_change,bool big) {
++	Bitu ip=decode.code-SegPhys(cs)+eip_change;
++	if (!big) ip&=0xffff;
++	return SegPhys(cs)+ip;
++}
++
+ static void dyn_exit_link(Bits eip_change) {
+-	gen_protectflags();
+-	gen_dop_word_imm(DOP_ADD,decode.big_op,DREG(EIP),(decode.code-decode.code_start)+eip_change);
+-	dyn_reduce_cycles();
++	dyn_protectflags_for(dyn_target(eip_change,decode.big_op),dyn_target(eip_change,decode.big_op));
+ 	dyn_save_critical_regs();
+-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlock,cache.start));
++	dyn_eip_add((decode.code-decode.code_start)+eip_change,decode.big_op);
++	dyn_jmp_link(0);
+ 	dyn_closeblock();
+ }
+ 
+ static void dyn_branched_exit(BranchTypes btype,Bit32s eip_add) {
+ 	Bitu eip_base=decode.code-decode.code_start;
+- 	gen_needflags();
+- 	gen_protectflags();
++	// flags already on the stack are tested there instead of a slow POPFD/PUSHFD
++	static const Bit16u stack_flag_mask[BR_L]={
++		FLAG_OF,FLAG_OF,FLAG_CF,FLAG_CF,FLAG_ZF,FLAG_ZF,FLAG_CF|FLAG_ZF,FLAG_CF|FLAG_ZF,
++		FLAG_SF,FLAG_SF,FLAG_PF,FLAG_PF};
++	bool stack_test=!x86gen.flagsactive;
++	if (!stack_test) dyn_protectflags_for(dyn_target(0,decode.big_op),dyn_target(eip_add,decode.big_op));
++	else x86gen.pushf_pos=0;
+ 	dyn_save_noncritical_regs();
+ 	gen_releasereg(DREG(FLAGS));
+ 	gen_releasereg(DREG(EIP));
+ 
+-	gen_preloadreg(DREG(CYCLES));
+-	gen_preloadreg(DREG(EIP));
+-	DynReg save_cycles,save_eip;
+-	dyn_saveregister(DREG(CYCLES),&save_cycles);
+-	dyn_saveregister(DREG(EIP),&save_eip);
+-	Bit8u * data=gen_create_branch(btype);
++	gen_releasereg(DREG(CYCLES));
++	Bit8u * data;
++	if (stack_test && btype>=BR_L) {
++		// sf!=of in bit 7 of [esp]^([esp]>>4), zf in bit 6 as the host df is clear
++		cache_addw(0x0c8b);		// mov ecx,[esp]
++		cache_addb(0x24);
++		cache_addw(0xe9c1);		// shr ecx,4
++		cache_addb(4);
++		cache_addw(0x0c33);		// xor ecx,[esp]
++		cache_addb(0x24);
++		cache_addw(0xc1f6);		// test cl,mask
++		cache_addb(btype<BR_LE ? 0x80 : 0xc0);
++		data=gen_create_branch((btype&1)?BR_Z:BR_NZ);
++	} else if (stack_test) {
++		Bit16u mask=stack_flag_mask[btype];
++		if (mask<0x100) {
++			cache_addw(0x04f6);		// test byte [esp],mask
++			cache_addb(0x24);
++			cache_addb((Bit8u)mask);
++		} else {
++			cache_addw(0x44f6);		// test byte [esp+1],mask>>8
++			cache_addw(0x0124);
++			cache_addb((Bit8u)(mask>>8));
++		}
++		data=gen_create_branch((btype&1)?BR_Z:BR_NZ);
++	} else data=gen_create_branch(btype);
+ 
+  	/* Branch not taken */
+-	dyn_reduce_cycles();
+- 	gen_dop_word_imm(DOP_ADD,decode.big_op,DREG(EIP),eip_base);
+-	gen_releasereg(DREG(CYCLES));
+- 	gen_releasereg(DREG(EIP));
+- 	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlock,cache.start));
++	dyn_eip_add(eip_base,decode.big_op);
++ 	dyn_jmp_link(0);
+  	gen_fill_branch(data);
+ 
+  	/* Branch taken */
+-	dyn_restoreregister(&save_cycles,DREG(CYCLES));
+-	dyn_restoreregister(&save_eip,DREG(EIP));
+-	dyn_reduce_cycles();
+- 	gen_dop_word_imm(DOP_ADD,decode.big_op,DREG(EIP),eip_base+eip_add);
+-	gen_releasereg(DREG(CYCLES));
+- 	gen_releasereg(DREG(EIP));
+- 	gen_jmp_ptr(&decode.block->link[1].to,offsetof(CacheBlock,cache.start));
++	dyn_eip_add(eip_base+eip_add,decode.big_op);
++ 	dyn_jmp_link(1);
+  	dyn_closeblock();
+ }
+ 
+@@ -1830,7 +2533,6 @@ enum LoopTypes {
+ };
+ 
+ static void dyn_loop(LoopTypes type) {
+-	dyn_reduce_cycles();
+ 	Bits eip_add=(Bit8s)decode_fetchb();
+ 	Bitu eip_base=decode.code-decode.code_start;
+ 	Bit8u * branch1=0;Bit8u * branch2=0;
+@@ -1862,7 +2564,7 @@ static void dyn_loop(LoopTypes type) {
+ 	}
+ 	gen_lea(DREG(EIP),DREG(EIP),0,0,eip_base+eip_add);
+ 	gen_releasereg(DREG(EIP));
+-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlock,cache.start));
++	dyn_jmp_link(0);
+ 	if (branch1) {
+ 		gen_fill_branch(branch1);
+ 		gen_sop_word(SOP_DEC,decode.big_addr,DREG(ECX));
+@@ -1872,17 +2574,49 @@ static void dyn_loop(LoopTypes type) {
+ 	gen_fill_branch(branch2);
+ 	gen_lea(DREG(EIP),DREG(EIP),0,0,eip_base);
+ 	gen_releasereg(DREG(EIP));
+-	gen_jmp_ptr(&decode.block->link[1].to,offsetof(CacheBlock,cache.start));
++	dyn_jmp_link(1);
+ 	dyn_closeblock();
+ }
+ 
++// leave the block after a transfer to a computed near target, continuing
++// directly at the block link[0] was made for if the target is the same
++static void dyn_exit_indirect(void) {
++	dyn_exit_cycles();
++	gen_load_host(&Segs.phys[cs],DREG(TMPW),4);
++	gen_dop_word(DOP_ADD,true,DREG(TMPW),DREG(EIP));
++	GenReg * gr=FindDynReg(DREG(TMPW));
++	cache_addb(0x3b);		// cmp reg,[link_ip]
++	cache_addb(0x05|(gr->index<<3));
++	cache_addd((Bit32u)&decode.block->link_ip);
++	gen_releasereg(DREG(TMPW));
++	Bit8u * miss=gen_create_branch(BR_NZ);
++	dyn_jmp_link(0,false);
++	gen_fill_branch(miss);
++	// second level: global table of computed targets, all registers are saved here
++	Bit8u r=(Bit8u)gr->index, t=(r==X86_REG_ECX)?X86_REG_EAX:X86_REG_ECX;
++	cache_addb(0x8b);			// mov t,r
++	cache_addb(0xc0+(t<<3)+r);
++	cache_addw(0xe081+(t<<8));	// and t,DYN_IND_SIZE-1
++	cache_addd(DYN_IND_SIZE-1);
++	cache_addb(0x3b);			// cmp r,[dyn_ind.ip+t*4]
++	cache_addb(0x04+(r<<3));
++	cache_addb(0x85+(t<<3));
++	cache_addd((Bit32u)dyn_ind.ip);
++	Bit8u * miss2=gen_create_branch(BR_NZ);
++	cache_addw(0x24ff);			// jmp [dyn_ind.code+t*4]
++	cache_addb(0x85+(t<<3));
++	cache_addd((Bit32u)dyn_ind.code);
++	gen_fill_branch(miss2);
++	gen_save_host_direct(&cache.block.running,(Bit32u)decode.block);
++	gen_return(BR_Link1);
++}
++
+ static void dyn_ret_near(Bitu bytes) {
+ 	gen_protectflags();
+-	dyn_reduce_cycles();
+ 	dyn_pop(DREG(EIP));
+ 	if (bytes) gen_dop_word_imm(DOP_ADD,true,DREG(ESP),bytes);
+ 	dyn_save_critical_regs();
+-	gen_return(BR_Normal);
++	dyn_exit_indirect();
+ 	dyn_closeblock();
+ }
+ 
+@@ -1895,9 +2629,8 @@ static void dyn_call_near_imm(void) {
+ 	gen_dop_word_imm(DOP_ADD,decode.big_op,DREG(TMPW),imm);
+ 	if (cpu.code.big) gen_dop_word(DOP_MOV,true,DREG(EIP),DREG(TMPW));
+ 	else gen_extend_word(false,DREG(EIP),DREG(TMPW));
+-	dyn_reduce_cycles();
+ 	dyn_save_critical_regs();
+-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlock,cache.start));
++	dyn_jmp_link(0);
+ 	dyn_closeblock();
+ }
+ 
+@@ -1999,28 +2732,31 @@ static CacheBlock * CreateCacheBlock(CodePageHandler * codepage,PhysPt start,Bit
+ 	decode.page.wmap=codepage->write_map;
+ 	decode.page.invmap=codepage->invalidation_map;
+ 	decode.page.first=start >> 12;
++	decode.scan_end=0;
++	decode.flagscan=false;
++	// 16-bit code reloads segments often and has short blocks, the checks do not pay off there
++	decode.stackconst=!dyn_segconst_off.count((Bit32u)((codepage->GetPhysPage()<<12)|(start&4095)));
++	decode.segconst=cpu.code.big && decode.stackconst;
++	decode.seg_guarded=0;
++	decode.seg_loaded=0;
+ 	decode.active_block=decode.block=cache_openblock();
+ 	decode.block->page.start=decode.page.index;
+ 	codepage->AddCacheBlock(decode.block);
+ 
+-	gen_save_host_direct(&cache.block.running,(Bit32u)decode.block);
+ 	for (i=0;i<G_MAX;i++) {
+ 		DynRegs[i].flags&=~(DYNFLG_ACTIVE|DYNFLG_CHANGED);
+ 		DynRegs[i].genreg=0;
+ 	}
+ 	gen_reinit();
+-	/* Start with the cycles check */
++	// cycles are checked by the exits and the dispatcher
+ 	gen_protectflags();
+-	gen_dop_word_imm(DOP_CMP,true,DREG(CYCLES),0);
+-	save_info[used_save_info].branch_pos=gen_create_branch_long(BR_LE);
+-	save_info[used_save_info].type=cycle_check;
+-	used_save_info++;
+-	gen_releasereg(DREG(CYCLES));
+ 	decode.cycles=0;
+ #ifdef X86_DYNFPU_DH_ENABLED
+ 	bool fpu_used=false;
+ #endif
+ 	while (max_opcodes--) {
++		// out of line code is added at the end, stay well within CACHE_MAXSIZE
++		if (GCC_UNLIKELY((Bitu)(cache.pos-decode.block->cache.start)>CACHE_MAXSIZE/2)) break;
+ /* Init prefixes */
+ 		decode.big_addr=cpu.code.big;
+ 		decode.big_op=cpu.code.big;
+@@ -2028,6 +2764,9 @@ static CacheBlock * CreateCacheBlock(CodePageHandler * codepage,PhysPt start,Bit
+ 		decode.rep=REP_NONE;
+ 		decode.cycles++;
+ 		decode.op_start=decode.code;
++		decode.flagscan=true;
++		gen_ea_pending=false;
++		decode.ea_keep=false;
+ restart_prefix:
+ 		Bitu opcode;
+ 		if (!decode.page.invmap) opcode=decode_fetchb();
+@@ -2069,6 +2808,15 @@ restart_prefix:
+ 				dyn_branched_exit((BranchTypes)(dual_code&0xf),
+ 					decode.big_op ? (Bit32s)decode_fetchd() : (Bit16s)decode_fetchw());	
+ 				goto finish_block;
++			/* SETcc Eb */
++			case 0x90:case 0x91:case 0x92:case 0x93:case 0x94:case 0x95:case 0x96:case 0x97:
++			case 0x98:case 0x99:case 0x9a:case 0x9b:case 0x9c:case 0x9d:case 0x9e:case 0x9f:
++				dyn_setcc((BranchTypes)(dual_code&0xf));
++				break;
++			/* BT/BTS/BTR/BTC Ev,Gv */
++			case 0xa3:case 0xab:case 0xb3:case 0xbb:
++				dyn_btx_ev_gv((Bit8u)dual_code);
++				break;
+ 			/* PUSH/POP FS */
+ 			case 0xa0:dyn_push_seg(fs);break;
+ 			case 0xa1:dyn_pop_seg(fs);break;
+@@ -2180,17 +2928,11 @@ restart_prefix:
+ 			dyn_pop(&DynRegs[opcode&7]);
+ 			break;
+ 		case 0x60:		/* PUSHA */
+-			gen_dop_word(DOP_MOV,true,DREG(TMPW),DREG(ESP));
+-			for (i=G_EAX;i<=G_EDI;i++) {
+-				dyn_push_unchecked((i!=G_ESP) ? &DynRegs[i] : DREG(TMPW));
+-			}
+-			gen_releasereg(DREG(TMPW));
+-			break;
+ 		case 0x61:		/* POPA */
+-			for (i=G_EDI;i>=G_EAX;i--) {
+-				dyn_pop((i!=G_ESP) ? &DynRegs[i] : DREG(TMPW),false);
+-			}
+-			gen_releasereg(DREG(TMPW));
++			gen_protectflags();
++			dyn_save_noncritical_regs();
++			gen_call_function(opcode==0x60 ? (void *)&dyn_helper_pusha : (void *)&dyn_helper_popa,
++				"%Id",decode.big_op);
+ 			break;
+ 		//segprefix FS,GS
+ 		case 0x64:dyn_segprefix(fs);goto restart_prefix;
+@@ -2269,6 +3011,8 @@ restart_prefix:
+ 			break;
+ 		/* CALL FAR Ip */
+ 		case 0x9a:dyn_call_far_imm();goto finish_block;
++		case 0x9e:dyn_ahf(true);break;		//SAHF
++		case 0x9f:dyn_ahf(false);break;		//LAHF
+ 		case 0x9c:		//PUSHF
+ 			gen_protectflags();
+ 			gen_releasereg(DREG(ESP));
+@@ -2288,14 +3032,14 @@ restart_prefix:
+ 			break;
+ 		/* MOV AL,direct addresses */
+ 		case 0xa0:
+-			gen_lea(DREG(EA),decode.segprefix ? decode.segprefix : DREG(DS),0,0,
+-				decode.big_addr ? decode_fetchd() : decode_fetchw());
++			dyn_ea_direct(decode.segprefix ? decode.segprefix : DREG(DS),
++				decode.big_addr ? (Bits)decode_fetchd() : (Bits)decode_fetchw(),true);
+ 			dyn_read_byte_release(DREG(EA),DREG(EAX),false);
+ 			break;
+ 		/* MOV AX,direct addresses */
+ 		case 0xa1:
+-			gen_lea(DREG(EA),decode.segprefix ? decode.segprefix : DREG(DS),0,0,
+-				decode.big_addr ? decode_fetchd() : decode_fetchw());
++			dyn_ea_direct(decode.segprefix ? decode.segprefix : DREG(DS),
++				decode.big_addr ? (Bits)decode_fetchd() : (Bits)decode_fetchw(),true);
+ 			dyn_read_word_release(DREG(EA),DREG(EAX),decode.big_op);
+ 			break;
+ 		/* MOV direct address,AL */
+@@ -2305,18 +3049,18 @@ restart_prefix:
+ 				if (decode_fetchd_imm(val)) {
+ 					gen_lea_imm_mem(DREG(EA),decode.segprefix ? decode.segprefix : DREG(DS),(void*)val);
+ 				} else {
+-					gen_lea(DREG(EA),decode.segprefix ? decode.segprefix : DREG(DS),0,0,(Bits)val);
++					dyn_ea_direct(decode.segprefix ? decode.segprefix : DREG(DS),(Bits)val,true);
+ 				}
+ 				dyn_write_byte_release(DREG(EA),DREG(EAX),false);
+ 			} else {
+-				gen_lea(DREG(EA),decode.segprefix ? decode.segprefix : DREG(DS),0,0,decode_fetchw());
++				dyn_ea_direct(decode.segprefix ? decode.segprefix : DREG(DS),decode_fetchw(),true);
+ 				dyn_write_byte_release(DREG(EA),DREG(EAX),false);
+ 			}
+ 			break;
+ 		/* MOV direct addresses,AX */
+ 		case 0xa3:
+-			gen_lea(DREG(EA),decode.segprefix ? decode.segprefix : DREG(DS),0,0,
+-				decode.big_addr ? decode_fetchd() : decode_fetchw());
++			dyn_ea_direct(decode.segprefix ? decode.segprefix : DREG(DS),
++				decode.big_addr ? (Bits)decode_fetchd() : (Bits)decode_fetchw(),true);
+ 			dyn_write_word_release(DREG(EA),DREG(EAX),decode.big_op);
+ 			break;
+ 		/* MOVSB/W/D*/
+@@ -2599,7 +3343,7 @@ restart_prefix:
+ 			case 0x0://INC Eb
+ 			case 0x1://DEC Eb
+ 				if (decode.modrm.mod<3) {
+-					dyn_fill_ea();dyn_read_byte(DREG(EA),DREG(TMPB),false);
++					dyn_fill_ea_rmw();dyn_read_byte(DREG(EA),DREG(TMPB),false);
+ 					gen_needcarry();
+ 					gen_sop_byte(decode.modrm.reg==0 ? SOP_INC : SOP_DEC,DREG(TMPB),0);
+ 					dyn_write_byte_release(DREG(EA),DREG(TMPB),false);
+@@ -2625,7 +3369,10 @@ restart_prefix:
+ 			{
+             dyn_get_modrm();DynReg * src;
+ 			if (decode.modrm.mod<3) {
+-				dyn_fill_ea();
++				// far CALL/JMP use the effective address again after reading the offset
++				if (decode.modrm.reg<2) dyn_fill_ea_rmw();
++				else if (decode.modrm.reg!=3 && decode.modrm.reg!=5) dyn_fill_ea_once();
++				else dyn_fill_ea();
+ 				dyn_read_word(DREG(EA),DREG(TMPW),decode.big_op);
+ 				src=DREG(TMPW);
+ 			} else src=&DynRegs[decode.modrm.rm];
+@@ -2644,10 +3391,10 @@ restart_prefix:
+ 				dyn_push(DREG(TMPB));
+ 				gen_releasereg(DREG(TMPB));
+ 				gen_dop_word(DOP_MOV,decode.big_op,DREG(EIP),src);
+-				goto core_close_block;
++				goto core_close_indirect;
+ 			case 0x4:	/* JMP Ev */
+ 				gen_dop_word(DOP_MOV,decode.big_op,DREG(EIP),src);
+-				goto core_close_block;
++				goto core_close_indirect;
+ 			case 0x3:	/* CALL Ep */
+ 			case 0x5:	/* JMP Ep */
+ 				gen_protectflags();
+@@ -2679,10 +3426,10 @@ restart_prefix:
+ 		}
+ 	}
+ 	// link to next block because the maximal number of opcodes has been reached
+-	dyn_set_eip_end();
+-	dyn_reduce_cycles();
++	dyn_protectflags_for(decode.code,decode.code);
+ 	dyn_save_critical_regs();
+-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlock,cache.start));
++	dyn_eip_add(decode.code-decode.code_start,cpu.code.big);
++	dyn_jmp_link(0);
+ 	dyn_closeblock();
+ 	goto finish_block;
+ core_close_block:
+@@ -2691,6 +3438,11 @@ core_close_block:
+ 	gen_return(BR_Normal);
+ 	dyn_closeblock();
+ 	goto finish_block;
++core_close_indirect:
++	dyn_save_critical_regs();
++	dyn_exit_indirect();
++	dyn_closeblock();
++	goto finish_block;
+ illegalopcode:
+ 	dyn_set_eip_last();
+ 	dyn_reduce_cycles();
+diff --git a/src/cpu/core_dyn_x86/dyn_fpu_dh.h b/src/cpu/core_dyn_x86/dyn_fpu_dh.h
+--- a/src/cpu/core_dyn_x86/dyn_fpu_dh.h
++++ b/src/cpu/core_dyn_x86/dyn_fpu_dh.h
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -59,15 +60,6 @@ static void FPU_FST_80(PhysPt addr) {
+ 	mem_writew(addr+8,dyn_dh_fpu.temp.m3);
+ }
+ 
+-static void FPU_FLDCW_DH(PhysPt addr){
+-	dyn_dh_fpu.cw = mem_readw(addr);
+-	dyn_dh_fpu.temp.m1 = (Bit32u)(dyn_dh_fpu.cw|0x3f);
+-}
+-
+-static void FPU_FNSTCW_DH(PhysPt addr){
+-	mem_writew(addr,(Bit16u)(dyn_dh_fpu.cw&0xffff));
+-}
+-
+ static void FPU_FNINIT_DH(void){
+ 	dyn_dh_fpu.cw = 0x37f;
+ }
+@@ -149,17 +141,78 @@ static void FPU_FRSTOR_DH(PhysPt addr){
+ 	}
+ }
+ 
++// x87 operation opcode with a m16/m32/m64 operand at DREG(EA): directly on
++// the host memory if the operand lies within a page with a TLB entry,
++// else through dyn_dh_fpu.temp with the generic memory access
++// x87 operation on host memory after an inline TLB lookup, the address stays
++// in its register, page crossing and TLB misses take an out of line helper path
++static void dh_fpu_mem(Bit8u opcode,Bitu size,bool store,void * slow) {
++	if (gen_ea_pending) {
++		// base+disp or constant address without an address register
++		Bit8u base=dyn_mem_addr_ea(),* unaligned=0,* miss;
++		Bit32u host;
++		if (dyn_mem_abs(size,store,host)) {
++			miss=gen_create_branch_long(BR_NZ);
++			cache_addb(opcode);
++			cache_addb(0x05|(decode.modrm.reg<<3));
++			cache_addd(host);
++		} else {
++			if (size==8) {
++				cache_addb(0x8d);		// lea ecx,[base+disp]
++				dyn_mem_modrm(1,base,0xff,decode.ea_disp);
++				cache_addw(0xe181);		// and ecx,0xfff
++				cache_addd(0xfff);
++				cache_addw(0xf981);		// cmp ecx,0x1000-size
++				cache_addd(0x1000-size);
++				unaligned=gen_create_branch_long(BR_NBE);
++			}
++			Bit8u * u2;
++			miss=dyn_mem_fast_ea(size==8?1:size,store,base,&u2);
++			if (size!=8) unaligned=u2;
++			cache_addb(opcode);		// op [ecx+base+disp]
++			dyn_mem_modrm((Bit8u)decode.modrm.reg,1,base,decode.ea_disp);
++		}
++		x86gen.regs[X86_REG_ECX]->notusable=false;
++		dyn_mem_slow(store?dmo_fpu_store:dmo_fpu_load,0,0xff,miss,unaligned);
++		save_info[used_save_info-1].fpu_func=slow;
++		save_info[used_save_info-1].fpu_opcode=opcode;
++		save_info[used_save_info-1].fpu_reg=(Bit8u)decode.modrm.reg;
++		return;
++	}
++	dyn_mem_base=0xff;
++	GenReg * ar=dyn_mem_addr(DREG(EA));
++	Bit8u a=(Bit8u)ar->index;
++	Bit8u * unaligned;
++	if (size==8) {
++		cache_addw(0xc88b+(a<<8));	// mov ecx,addr
++		cache_addw(0xe181);		// and ecx,0xfff
++		cache_addd(0xfff);
++		cache_addw(0xf981);		// cmp ecx,0x1000-size
++		cache_addd(0x1000-size);
++		unaligned=gen_create_branch_long(BR_NBE);
++	}
++	Bit8u * u2;
++	Bit8u * miss=dyn_mem_fast(size==8?1:size,store,a,&u2);
++	if (size!=8) unaligned=u2;
++	cache_addb(opcode);		// op [ecx+addr]
++	cache_addb(0x04|(decode.modrm.reg<<3));
++	cache_addb((a<<3)+1);
++	x86gen.regs[X86_REG_ECX]->notusable=false;
++	dyn_mem_slow(store?dmo_fpu_store:dmo_fpu_load,0,a,miss,unaligned);
++	save_info[used_save_info-1].fpu_func=slow;
++	save_info[used_save_info-1].fpu_opcode=opcode;
++	save_info[used_save_info-1].fpu_reg=(Bit8u)decode.modrm.reg;
++	gen_releasereg(DREG(EA));
++}
++
+ static void dh_fpu_esc0(){
+ 	dyn_get_modrm(); 
+ 	if (decode.modrm.val >= 0xc0) {
+ 		cache_addb(0xd8);
+ 		cache_addb(decode.modrm.val);
+ 	} else { 
+-		dyn_fill_ea();
+-		gen_call_function((void*)&FPU_FLD_32,"%Ddr",DREG(EA)); 
+-		cache_addb(0xd8);
+-		cache_addb(0x05|(decode.modrm.reg<<3));
+-		cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++		dyn_fill_ea_once();
++		dh_fpu_mem(0xd8,4,false,(void*)&FPU_FLD_32);
+ 	}
+ }
+ 
+@@ -171,28 +224,19 @@ static void dh_fpu_esc1(){
+ 	} else {
+ 		Bitu group=(decode.modrm.val >> 3) & 7;
+ 		Bitu sub=(decode.modrm.val & 7);
+-		dyn_fill_ea(); 
++		dyn_fill_ea_once(); 
+ 		switch(group){
+ 		case 0x00: /* FLD float*/
+-			gen_call_function((void*)&FPU_FLD_32,"%Ddr",DREG(EA));
+-			cache_addb(0xd9);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++			dh_fpu_mem(0xd9,4,false,(void*)&FPU_FLD_32);
+ 			break;
+ 		case 0x01: /* UNKNOWN */
+ 			LOG(LOG_FPU,LOG_WARN)("ESC EA 1:Unhandled group %d subfunction %d",group,sub);
+ 			break;
+ 		case 0x02: /* FST float*/
+-			cache_addb(0xd9);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_32,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xd9,4,true,(void*)&FPU_FST_32);
+ 			break;
+ 		case 0x03: /* FSTP float*/
+-			cache_addb(0xd9);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_32,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xd9,4,true,(void*)&FPU_FST_32);
+ 			break;
+ 		case 0x04: /* FLDENV */
+ 			gen_call_function((void*)&FPU_FLDENV_DH,"%Ddr",DREG(EA));
+@@ -201,7 +245,22 @@ static void dh_fpu_esc1(){
+ 			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+ 			break;
+ 		case 0x05: /* FLDCW */
+-			gen_call_function((void *)&FPU_FLDCW_DH,"%Ddr",DREG(EA));
++			{
++				// guest control word to cw, the host one keeps exceptions masked
++				gen_protectflags();
++				dyn_read_word_release(DREG(EA),DREG(TMPW),false);
++				gen_extend_word(false,DREG(TMPW),DREG(TMPW));
++				Bit8u r=FindDynReg(DREG(TMPW))->index;
++				cache_addb(0x89);		// mov [cw],r
++				cache_addb(0x05|(r<<3));
++				cache_addd((Bit32u)&dyn_dh_fpu.cw);
++				cache_addw(0xc883+(r<<8));	// or r,0x3f
++				cache_addb(0x3f);
++				cache_addb(0x89);		// mov [temp.m1],r
++				cache_addb(0x05|(r<<3));
++				cache_addd((Bit32u)&dyn_dh_fpu.temp.m1);
++				gen_releasereg(DREG(TMPW));
++			}
+ 			cache_addb(0xd9);
+ 			cache_addb(0x05|(decode.modrm.reg<<3));
+ 			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+@@ -213,7 +272,9 @@ static void dh_fpu_esc1(){
+ 			gen_call_function((void*)&FPU_FSTENV_DH,"%Ddr",DREG(EA));
+ 			break;
+ 		case 0x07:  /* FNSTCW*/
+-			gen_call_function((void*)&FPU_FNSTCW_DH,"%Ddr",DREG(EA));
++			gen_mov_host(&dyn_dh_fpu.cw,DREG(TMPW),4);
++			dyn_write_word_release(DREG(EA),DREG(TMPW),false);
++			gen_releasereg(DREG(TMPW));
+ 			break;
+ 		default:
+ 			LOG(LOG_FPU,LOG_WARN)("ESC EA 1:Unhandled group %d subfunction %d",group,sub);
+@@ -228,11 +289,8 @@ static void dh_fpu_esc2(){
+ 		cache_addb(0xda);
+ 		cache_addb(decode.modrm.val);
+ 	} else {
+-		dyn_fill_ea(); 
+-		gen_call_function((void*)&FPU_FLD_32,"%Ddr",DREG(EA)); 
+-		cache_addb(0xda);
+-		cache_addb(0x05|(decode.modrm.reg<<3));
+-		cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++		dyn_fill_ea_once(); 
++		dh_fpu_mem(0xda,4,false,(void*)&FPU_FLD_32);
+ 	}
+ }
+ 
+@@ -272,28 +330,19 @@ static void dh_fpu_esc3(){
+ 	} else {
+ 		Bitu group=(decode.modrm.val >> 3) & 7;
+ 		Bitu sub=(decode.modrm.val & 7);
+-		dyn_fill_ea(); 
++		dyn_fill_ea_once(); 
+ 		switch(group){
+ 		case 0x00:	/* FILD */
+-			gen_call_function((void*)&FPU_FLD_32,"%Ddr",DREG(EA));
+-			cache_addb(0xdb);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++			dh_fpu_mem(0xdb,4,false,(void*)&FPU_FLD_32);
+ 			break;
+ 		case 0x01:	/* FISTTP */
+ 			LOG(LOG_FPU,LOG_WARN)("ESC 3 EA:Unhandled group %d subfunction %d",group,sub);
+ 			break;
+ 		case 0x02:	/* FIST */
+-			cache_addb(0xdb);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_32,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdb,4,true,(void*)&FPU_FST_32);
+ 			break;
+ 		case 0x03:	/* FISTP */
+-			cache_addb(0xdb);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_32,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdb,4,true,(void*)&FPU_FST_32);
+ 			break;
+ 		case 0x05:	/* FLD 80 Bits Real */
+ 			gen_call_function((void*)&FPU_FLD_80,"%Ddr",DREG(EA));
+@@ -321,11 +370,8 @@ static void dh_fpu_esc4(){
+ 		cache_addb(0xdc);
+ 		cache_addb(decode.modrm.val);
+ 	} else { 
+-		dyn_fill_ea(); 
+-		gen_call_function((void*)&FPU_FLD_64,"%Ddr",DREG(EA)); 
+-		cache_addb(0xdc);
+-		cache_addb(0x05|(decode.modrm.reg<<3));
+-		cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++		dyn_fill_ea_once(); 
++		dh_fpu_mem(0xdc,8,false,(void*)&FPU_FLD_64);
+ 	}
+ }
+ 
+@@ -335,30 +381,21 @@ static void dh_fpu_esc5(){
+ 		cache_addb(0xdd);
+ 		cache_addb(decode.modrm.val);
+ 	} else {
+-		dyn_fill_ea(); 
++		dyn_fill_ea_once(); 
+ 		Bitu group=(decode.modrm.val >> 3) & 7;
+ 		Bitu sub=(decode.modrm.val & 7);
+ 		switch(group){
+ 		case 0x00:  /* FLD double real*/
+-			gen_call_function((void*)&FPU_FLD_64,"%Ddr",DREG(EA));
+-			cache_addb(0xdd);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++			dh_fpu_mem(0xdd,8,false,(void*)&FPU_FLD_64);
+ 			break;
+ 		case 0x01:  /* FISTTP longint*/
+ 			LOG(LOG_FPU,LOG_WARN)("ESC 5 EA:Unhandled group %d subfunction %d",group,sub);
+ 			break;
+ 		case 0x02:   /* FST double real*/
+-			cache_addb(0xdd);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_64,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdd,8,true,(void*)&FPU_FST_64);
+ 			break;
+ 		case 0x03:	/* FSTP double real*/
+-			cache_addb(0xdd);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_64,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdd,8,true,(void*)&FPU_FST_64);
+ 			break;
+ 		case 0x04:	/* FRSTOR */
+ 			gen_call_function((void*)&FPU_FRSTOR_DH,"%Ddr",DREG(EA));
+@@ -375,10 +412,7 @@ static void dh_fpu_esc5(){
+ 			cache_addb(0xe3);
+ 			break;
+ 		case 0x07:   /* FNSTSW */
+-			cache_addb(0xdd);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_16,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdd,2,true,(void*)&FPU_FST_16);
+ 			break;
+ 		default:
+ 			LOG(LOG_FPU,LOG_WARN)("ESC 5 EA:Unhandled group %d subfunction %d",group,sub);
+@@ -394,11 +428,8 @@ static void dh_fpu_esc6(){
+ 		cache_addb(0xde);
+ 		cache_addb(decode.modrm.val);
+ 	} else {
+-		dyn_fill_ea(); 
+-		gen_call_function((void*)&FPU_FLD_16,"%Ddr",DREG(EA)); 
+-		cache_addb(0xde);
+-		cache_addb(0x05|(decode.modrm.reg<<3));
+-		cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++		dyn_fill_ea_once(); 
++		dh_fpu_mem(0xde,2,false,(void*)&FPU_FLD_16);
+ 	}
+ }
+ 
+@@ -441,28 +472,19 @@ static void dh_fpu_esc7(){
+ 			break;
+ 		}
+ 	} else {
+-		dyn_fill_ea(); 
++		dyn_fill_ea_once(); 
+ 		switch(group){
+ 		case 0x00:  /* FILD Bit16s */
+-			gen_call_function((void*)&FPU_FLD_16,"%Ddr",DREG(EA));
+-			cache_addb(0xdf);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++			dh_fpu_mem(0xdf,2,false,(void*)&FPU_FLD_16);
+ 			break;
+ 		case 0x01:
+ 			LOG(LOG_FPU,LOG_WARN)("ESC 7 EA:Unhandled group %d subfunction %d",group,sub);
+ 			break;
+ 		case 0x02:   /* FIST Bit16s */
+-			cache_addb(0xdf);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_16,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdf,2,true,(void*)&FPU_FST_16);
+ 			break;
+ 		case 0x03:	/* FISTP Bit16s */
+-			cache_addb(0xdf);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_16,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdf,2,true,(void*)&FPU_FST_16);
+ 			break;
+ 		case 0x04:   /* FBLD packed BCD */
+ 			gen_call_function((void*)&FPU_FLD_80,"%Ddr",DREG(EA));
+@@ -471,10 +493,7 @@ static void dh_fpu_esc7(){
+ 			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+ 			break;
+ 		case 0x05:  /* FILD Bit64s */
+-			gen_call_function((void*)&FPU_FLD_64,"%Ddr",DREG(EA));
+-			cache_addb(0xdf);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
++			dh_fpu_mem(0xdf,8,false,(void*)&FPU_FLD_64);
+ 			break;
+ 		case 0x06:	/* FBSTP packed BCD */
+ 			cache_addb(0xdf);
+@@ -483,10 +502,7 @@ static void dh_fpu_esc7(){
+ 			gen_call_function((void*)&FPU_FST_80,"%Ddr",DREG(EA));
+ 			break;
+ 		case 0x07:  /* FISTP Bit64s */
+-			cache_addb(0xdf);
+-			cache_addb(0x05|(decode.modrm.reg<<3));
+-			cache_addd((Bit32u)(&(dyn_dh_fpu.temp.m1)));
+-			gen_call_function((void*)&FPU_FST_64,"%Ddr",DREG(EA));
++			dh_fpu_mem(0xdf,8,true,(void*)&FPU_FST_64);
+ 			break;
+ 		default:
+ 			LOG(LOG_FPU,LOG_WARN)("ESC 7 EA:Unhandled group %d subfunction %d",group,sub);
+diff --git a/src/cpu/core_dyn_x86/helpers.h b/src/cpu/core_dyn_x86/helpers.h
+--- a/src/cpu/core_dyn_x86/helpers.h
++++ b/src/cpu/core_dyn_x86/helpers.h
+@@ -1,3 +1,7 @@
++/*
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
++ */
++
+ static bool dyn_helper_divb(Bit8u val) {
+ 	if (!val) return CPU_PrepareException(0,0);
+ 	Bitu quo=reg_ax / val;
+@@ -44,26 +48,101 @@ static bool dyn_helper_idivw(Bit16s val) {
+ 	return false;
+ }
+ 
++// hi:lo / d with hi<d, the host divide instead of a 64-bit library division
++static INLINE Bit32u dyn_div64_32(Bit32u hi,Bit32u lo,Bit32u d,Bit32u & rem) {
++#if defined(__GNUC__) && defined(__i386__)
++	Bit32u quo;
++	__asm__("divl %4" : "=a" (quo), "=d" (rem) : "a" (lo), "d" (hi), "rm" (d) : "cc");
++	return quo;
++#else
++	Bit64u num=(((Bit64u)hi)<<32)|lo;
++	rem=(Bit32u)(num%d);
++	return (Bit32u)(num/d);
++#endif
++}
++
+ static bool dyn_helper_divd(Bit32u val) {
+-	if (!val) return CPU_PrepareException(0,0);
+-	Bit64u num=(((Bit64u)reg_edx)<<32)|reg_eax;
+-	Bit64u quo=num/val;
+-	Bit32u rem=(Bit32u)(num % val);
+-	Bit32u quo32=(Bit32u)(quo&0xffffffff);
+-	if (quo!=(Bit64u)quo32) return CPU_PrepareException(0,0);
++	if (!val || reg_edx>=val) return CPU_PrepareException(0,0);
++	Bit32u rem;
++	reg_eax=dyn_div64_32(reg_edx,reg_eax,val,rem);
+ 	reg_edx=rem;
+-	reg_eax=quo32;
+ 	return false;
+ }
+ 
+ static bool dyn_helper_idivd(Bit32s val) {
+ 	if (!val) return CPU_PrepareException(0,0);
+-	Bit64s num=(((Bit64u)reg_edx)<<32)|reg_eax;
+-	Bit64s quo=num/val;
+-	Bit32s rem=(Bit32s)(num % val);
+-	Bit32s quo32s=(Bit32s)(quo&0xffffffff);
+-	if (quo!=(Bit64s)quo32s) return CPU_PrepareException(0,0);
+-	reg_edx=rem;
+-	reg_eax=quo32s;
++	bool numneg=(Bit32s)reg_edx<0;
++	Bit32u hi=reg_edx,lo=reg_eax;
++	if (numneg) {
++		lo=(Bit32u)-(Bit32s)lo;
++		hi=~hi+(lo==0);
++	}
++	Bit32u d=val<0 ? (Bit32u)-val : (Bit32u)val;
++	if (hi>=d) return CPU_PrepareException(0,0);
++	Bit32u rem,quo=dyn_div64_32(hi,lo,d,rem);
++	if (numneg!=(val<0)) {
++		if (quo>0x80000000u) return CPU_PrepareException(0,0);
++		quo=(Bit32u)-(Bit32s)quo;
++	} else if (quo>0x7fffffffu) return CPU_PrepareException(0,0);
++	reg_eax=quo;
++	reg_edx=numneg ? (Bit32u)-(Bit32s)rem : rem;
+ 	return false;
+ }
++
++// host memory of the PUSHA/POPA frame at sp if it lies on one directly mapped page
++static HostPt dyn_helper_pusha_frame(Bit32u sp,Bitu len,bool write) {
++	PhysPt lin=SegPhys(ss)+sp;
++	if (((lin^(lin+len-1))>>12) || sp+len-1>cpu.stack.mask) return 0;
++	HostPt tlb=write ? paging.tlb.write[lin>>12] : paging.tlb.read[lin>>12];
++	return tlb ? tlb+lin : 0;
++}
++
++// PUSHA/POPA in one call, each element accessed as by the PUSH/POP it replaces
++static void dyn_helper_pusha(bool big) {
++	Bitu size=big ? 4 : 2;
++	Bit32u sp=(reg_esp-8*size)&cpu.stack.mask;
++	HostPt frame=(reg_esp&cpu.stack.mask)>=8*size ? dyn_helper_pusha_frame(sp,8*size,true) : 0;
++	if (frame) {
++		// edi at the lowest address
++		for (Bitu i=G_EAX;i<=G_EDI;i++) {
++			Bit32u val=*(Bit32u *)DynRegs[i].data;
++			if (big) host_writed(frame+(7-i)*4,val);
++			else host_writew(frame+(7-i)*2,(Bit16u)val);
++		}
++		reg_esp=(reg_esp&cpu.stack.notmask)|sp;
++		return;
++	}
++	Bit32u esp=reg_esp;
++	for (Bitu i=G_EAX;i<=G_EDI;i++) {
++		Bit32u val=(i==G_ESP) ? esp : *(Bit32u *)DynRegs[i].data;
++		Bit32u sp=(reg_esp-(big ? 4 : 2))&cpu.stack.mask;
++		reg_esp=(reg_esp&cpu.stack.notmask)|sp;
++		if (big) mem_writed(SegPhys(ss)+sp,val);
++		else mem_writew(SegPhys(ss)+sp,(Bit16u)val);
++	}
++}
++
++static void dyn_helper_popa(bool big) {
++	Bitu size=big ? 4 : 2;
++	Bit32u sp=reg_esp&cpu.stack.mask;
++	HostPt frame=dyn_helper_pusha_frame(sp,8*size,false);
++	if (frame) {
++		for (Bitu i=G_EAX;i<=G_EDI;i++) {
++			if (i==G_ESP) continue;
++			Bit32u * reg=(Bit32u *)DynRegs[i].data;
++			if (big) *reg=host_readd(frame+(7-i)*4);
++			else *reg=(*reg&0xffff0000)|host_readw(frame+(7-i)*2);
++		}
++		reg_esp=(reg_esp&cpu.stack.notmask)|((sp+8*size)&cpu.stack.mask);
++		return;
++	}
++	for (Bits i=G_EDI;i>=G_EAX;i--) {
++		Bit32u sp=reg_esp&cpu.stack.mask;
++		if (i!=G_ESP) {
++			Bit32u * reg=(Bit32u *)DynRegs[i].data;
++			if (big) *reg=mem_readd(SegPhys(ss)+sp);
++			else *reg=(*reg&0xffff0000)|mem_readw(SegPhys(ss)+sp);
++		}
++		reg_esp=(reg_esp&cpu.stack.notmask)|((sp+(big ? 4 : 2))&cpu.stack.mask);
++	}
++}
+diff --git a/src/cpu/core_dyn_x86/risc_x86.h b/src/cpu/core_dyn_x86/risc_x86.h
+--- a/src/cpu/core_dyn_x86/risc_x86.h
++++ b/src/cpu/core_dyn_x86/risc_x86.h
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -35,6 +36,9 @@ static void gen_init(void);
+ 
+ static struct {
+ 	bool flagsactive;
++	Bit8u * pushf_pos;		// PUSHFD of flags that have not been read yet
++	bool dummyslot;			// the flags slot holds no live flags
++	Bitu pushf_save_info;	// first exit recorded after it
+ 	Bitu last_used;
+ 	GenReg * regs[X86_REGS];
+ } x86gen;
+@@ -146,42 +150,33 @@ return_address:
+ 	return retval;
+ }
+ 
++// an effective address of base+disp not computed yet, see dyn_fill_ea
++static bool gen_ea_pending;
++static void dyn_ea_materialize(void);
++
+ static GenReg * FindDynReg(DynReg * dynreg,bool stale=false) {
++	if (GCC_UNLIKELY(gen_ea_pending) && dynreg==DREG(EA)) dyn_ea_materialize();
+ 	x86gen.last_used++;
+ 	if (dynreg->genreg) {
+ 		dynreg->genreg->last_used=x86gen.last_used;
+ 		return dynreg->genreg;
+ 	}
+-	/* Find best match for selected global reg */
+-	Bits i;
+-	Bits first_used,first_index;
+-	first_used=-1;
+-	if (dynreg->flags & DYNFLG_HAS8) {
+-		/* Has to be eax,ebx,ecx,edx */
+-		for (i=first_index=0;i<=X86_REG_EBX;i++) {
+-			GenReg * genreg=x86gen.regs[i];
+-			if (genreg->notusable) continue;
+-			if (!(genreg->dynreg)) {
+-				genreg->Load(dynreg,stale);
+-				return genreg;
+-			}
+-			if (genreg->last_used<(Bitu)first_used) {
+-				first_used=genreg->last_used;
+-				first_index=i;
+-			}
++	/* Find best match for selected global reg, ecx last as memory access scratch */
++	static const Bit8u order8[]={X86_REG_EBX,X86_REG_EDX,X86_REG_EAX,X86_REG_ECX};
++	static const Bit8u order32[]={X86_REG_EDI,X86_REG_ESI,X86_REG_EBP,X86_REG_EBX,X86_REG_EDX,X86_REG_EAX,X86_REG_ECX};
++	const Bit8u * order=(dynreg->flags & DYNFLG_HAS8) ? order8 : order32;
++	Bitu count=(dynreg->flags & DYNFLG_HAS8) ? sizeof(order8) : sizeof(order32);
++	Bits first_used=-1,first_index=order[0];
++	for (Bitu o=0;o<count;o++) {
++		GenReg * genreg=x86gen.regs[order[o]];
++		if (genreg->notusable) continue;
++		if (!(genreg->dynreg)) {
++			genreg->Load(dynreg,stale);
++			return genreg;
+ 		}
+-	} else {
+-		for (i=first_index=X86_REGS-1;i>=0;i--) {
+-			GenReg * genreg=x86gen.regs[i];
+-			if (genreg->notusable) continue;
+-			if (!(genreg->dynreg)) {
+-				genreg->Load(dynreg,stale);
+-				return genreg;
+-			}
+-			if (genreg->last_used<(Bitu)first_used) {
+-				first_used=genreg->last_used;
+-				first_index=i;
+-			}
++		if (genreg->last_used<(Bitu)first_used) {
++			first_used=genreg->last_used;
++			first_index=order[o];
+ 		}
+ 	}
+ 	/* No free register found use earliest assigned one */
+@@ -204,6 +199,7 @@ static void gen_preloadreg(DynReg * dynreg) {
+ }
+ 
+ static void gen_releasereg(DynReg * dynreg) {
++	if (dynreg==DREG(EA)) gen_ea_pending=false;
+ 	GenReg * genreg=dynreg->genreg;
+ 	if (genreg) genreg->Release();
+ 	else dynreg->flags&=~(DYNFLG_ACTIVE|DYNFLG_CHANGED);
+@@ -239,29 +235,72 @@ static void gen_synchreg(DynReg * dnew,DynReg * dsynch) {
+ 	}
+ }
+ 
++static Bit32u gen_flags_eax;
++
++static void gen_discardflags(void);
++
+ static void gen_needflags(void) {
++	// nothing reads the flags in a dummy slot, the host flags are as undefined
++	if (!x86gen.flagsactive && x86gen.dummyslot && x86gen.pushf_pos) {
++		gen_discardflags();
++		return;
++	}
+ 	if (!x86gen.flagsactive) {
+ 		x86gen.flagsactive=true;
+-		cache_addb(0x9d);		//POPFD
++		x86gen.pushf_pos=0;
++		// SAHF and OF from an add of 0x78 instead of the microcoded POPFD
++		cache_addb(0xa3);		// mov [gen_flags_eax],eax
++		cache_addd((Bit32u)&gen_flags_eax);
++		cache_addw(0x048b);		// mov eax,[esp]
++		cache_addb(0x24);
++		cache_addw(0xe480);		// and ah,8
++		cache_addb(0x08);
++		cache_addw(0xc480);		// add ah,0x78
++		cache_addb(0x78);
++		cache_addw(0x248a);		// mov ah,[esp]
++		cache_addb(0x24);
++		cache_addb(0x9e);		// sahf
++		cache_addb(0xa1);		// mov eax,[gen_flags_eax]
++		cache_addd((Bit32u)&gen_flags_eax);
++		cache_addd(0x0424648d);	// lea esp,[esp+4]
+ 	}
+ }
+ 
++static bool dyn_flags_dead_now(void);
++
+ static void gen_protectflags(void) {
+ 	if (x86gen.flagsactive) {
+ 		x86gen.flagsactive=false;
+-		cache_addb(0x9c);		//PUSHFD
++		x86gen.pushf_pos=cache.pos;
++		x86gen.pushf_save_info=dyn_save_info_used();
++		// flags overwritten before being read get a PUSH EAX slot, no reader loads TF/DF/AC
++		x86gen.dummyslot=dyn_flags_dead_now();
++		cache_addb(x86gen.dummyslot ? 0x50 : 0x9c);		//PUSHFD
+ 	}
+ }
+ 
+ static void gen_discardflags(void) {
+ 	if (!x86gen.flagsactive) {
+ 		x86gen.flagsactive=true;
+-		cache_addw(0xc483);		//ADD ESP,4
+-		cache_addb(0x4);
++		// flags discarded unread need no stack slot, the PUSHFD becomes a NOP
++		// and exits recorded since then push a dummy slot themselves
++		if (x86gen.pushf_pos) {
++			*x86gen.pushf_pos=0x90;
++			dyn_mark_noflagslot(x86gen.pushf_save_info);
++			x86gen.pushf_pos=0;
++		} else {
++			cache_addw(0xc483);		//ADD ESP,4
++			cache_addb(0x4);
++		}
+ 	}
+ }
+ 
+ static void gen_needcarry(void) {
++	if (!x86gen.flagsactive && x86gen.dummyslot && x86gen.pushf_pos) {
++		gen_discardflags();
++		return;
++	}
++	x86gen.pushf_pos=0;
+ 	if (!x86gen.flagsactive) {
+ 		x86gen.flagsactive=true;
+ 		cache_addw(0x2cd1);			//SHR DWORD [ESP],1
+@@ -272,12 +311,14 @@ static void gen_needcarry(void) {
+ 
+ static void gen_setzeroflag(void) {
+ 	if (x86gen.flagsactive) IllegalOption("gen_setzeroflag");
++	x86gen.pushf_pos=0;
+ 	cache_addw(0x0c83);			//OR DWORD [ESP],0x40
+ 	cache_addw(0x4024);
+ }
+ 
+ static void gen_clearzeroflag(void) {
+ 	if (x86gen.flagsactive) IllegalOption("gen_clearzeroflag");
++	x86gen.pushf_pos=0;
+ 	cache_addw(0x2483);			//AND DWORD [ESP],~0x40
+ 	cache_addw(0xbf24);
+ }
+@@ -292,6 +333,7 @@ static void set_skipflags(bool state) {
+ static void gen_reinit(void) {
+ 	x86gen.last_used=0;
+ 	x86gen.flagsactive=false;
++	x86gen.pushf_pos=0;
+ 	for (Bitu i=0;i<X86_REGS;i++) {
+ 		x86gen.regs[i]->dynreg=0;
+ 	}
+@@ -654,8 +696,12 @@ static void gen_shift_byte_cl(Bitu op,DynReg * dr1,Bit8u di1,DynReg * drecx) {
+ 
+ static void gen_shift_byte_imm(Bitu op,DynReg * dr1,Bit8u di1,Bit8u imm) {
+ 	GenReg * gr1=FindDynReg(dr1);
+-	cache_addw(0xc0c0+(((Bit16u)op) << 11) + ((gr1->index+di1)<<8));
+-	cache_addb(imm);
++	// the count 1 form is shorter and much faster for RCL/RCR on some cores
++	if (imm==1) cache_addw(0xc0d0+(((Bit16u)op) << 11) + ((gr1->index+di1)<<8));
++	else {
++		cache_addw(0xc0c0+(((Bit16u)op) << 11) + ((gr1->index+di1)<<8));
++		cache_addb(imm);
++	}
+ 	dr1->flags|=DYNFLG_CHANGED;
+ }
+ 
+@@ -670,9 +716,9 @@ static void gen_shift_word_cl(Bitu op,bool dword,DynReg * dr1,DynReg * drecx) {
+ static void gen_shift_word_imm(Bitu op,bool dword,DynReg * dr1,Bit8u imm) {
+ 	GenReg * gr1=FindDynReg(dr1);
+ 	dr1->flags|=DYNFLG_CHANGED;
+-	if (!dword) {
+-		cache_addd(0x66|((0xc0c1+((Bit16u)op << 11) + (gr1->index<<8))|imm<<16)<<8);
+-	} else { 
++	if (!dword) cache_addb(0x66);
++	if (imm==1) cache_addw(0xc0d1+((Bit16u)op << 11) + (gr1->index<<8));	// count 1 form
++	else {
+ 		cache_addw(0xc0c1+((Bit16u)op << 11) + (gr1->index<<8));
+ 		cache_addb(imm);
+ 	}
+@@ -842,6 +888,7 @@ static void gen_call_function(void * func,char const* ops,...) {
+ 				break;
+ 			case 'F':				/* Release flags from stack */
+ 				release_flags=true;
++				x86gen.pushf_pos=0;
+ 				break;
+ 			default:
+ 				IllegalOption("gen_call_function unknown param");
+@@ -1013,6 +1060,7 @@ static void gen_jmp_ptr(void * ptr,Bits imm=0) {
+ 
+ static void gen_save_flags(DynReg * dynreg) {
+ 	if (GCC_UNLIKELY(x86gen.flagsactive)) IllegalOption("gen_save_flags");
++	x86gen.pushf_pos=0;
+ 	GenReg * genreg=FindDynReg(dynreg);
+ 	cache_addb(0x8b);					//MOV REG,[esp]
+ 	cache_addw(0x2404+(genreg->index << 3));
+@@ -1021,6 +1069,7 @@ static void gen_save_flags(DynReg * dynreg) {
+ 
+ static void gen_load_flags(DynReg * dynreg) {
+ 	if (GCC_UNLIKELY(x86gen.flagsactive)) IllegalOption("gen_load_flags");
++	x86gen.pushf_pos=0;
+ 	cache_addw(0xc483);				//ADD ESP,4
+ 	cache_addb(0x4);
+ 	GenReg * genreg=FindDynReg(dynreg);
+@@ -1035,6 +1084,7 @@ static void gen_save_host_direct(void * data,Bits imm) {
+ 
+ static void gen_return(BlockReturn retcode) {
+ 	gen_protectflags();
++	x86gen.pushf_pos=0;
+ 	cache_addb(0x59);			//POP ECX, the flags
+ 	if (retcode==0) cache_addw(0xc033);		//MOV EAX, 0
+ 	else {
+diff --git a/src/cpu/core_dyn_x86/string.h b/src/cpu/core_dyn_x86/string.h
+--- a/src/cpu/core_dyn_x86/string.h
++++ b/src/cpu/core_dyn_x86/string.h
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -26,10 +27,64 @@ enum STRING_OP {
+ 	STR_CMPSB=24,STR_CMPSW,STR_CMPSD
+ };
+ 
++#include "../string_runs.h"
++
++template <typename T> static INLINE T & dyn_str_acc(void);
++template <> INLINE Bit8u & dyn_str_acc<Bit8u>(void) { return reg_al; }
++template <> INLINE Bit16u & dyn_str_acc<Bit16u>(void) { return reg_ax; }
++template <> INLINE Bit32u & dyn_str_acc<Bit32u>(void) { return reg_eax; }
++
++// REP MOVS/STOS on runs within a page, leaves the remaining count in (E)CX
++// once the cycles are used up or at a faulting element, returns the fault
++template <typename T,DrcStrOp sop>
++static Bitu dyn_rep_string(PhysPt si_base,PhysPt di_base,Bitu big_addr) {
++	T unused=0;
++	T & acc=sop==DRC_STR_STOS ? dyn_str_acc<T>() : unused;
++	bool fault=false;
++	if (big_addr) reg_ecx=dyn_string_op<T,Bit32u,sop>(reg_ecx,0,si_base,di_base,reg_esi,reg_edi,acc,&fault);
++	else reg_cx=dyn_string_op<T,Bit16u,sop>(reg_cx,0,si_base,di_base,reg_si,reg_di,acc,&fault);
++	return fault;
++}
++
++static void dyn_rep_string_call(STRING_OP op,DynReg * si_base,DynReg * di_base) {
++	static void * const func[]={
++		(void*)&dyn_rep_string<Bit8u,DRC_STR_MOVS>,(void*)&dyn_rep_string<Bit16u,DRC_STR_MOVS>,
++		(void*)&dyn_rep_string<Bit32u,DRC_STR_MOVS>,0,
++		0,0,0,0,
++		(void*)&dyn_rep_string<Bit8u,DRC_STR_STOS>,(void*)&dyn_rep_string<Bit16u,DRC_STR_STOS>,
++		(void*)&dyn_rep_string<Bit32u,DRC_STR_STOS>
++	};
++	gen_protectflags();
++	gen_dop_word_imm(DOP_SUB,true,DREG(CYCLES),decode.cycles);
++	gen_releasereg(DREG(CYCLES));
++	decode.cycles=0;
++	// the helper works on the registers in memory
++	gen_releasereg(DREG(EAX));
++	gen_releasereg(DREG(ECX));
++	gen_releasereg(DREG(ESI));
++	gen_releasereg(DREG(EDI));
++	// the fault flag is tested as byte, TMPB has a byte register
++	gen_call_function(func[op-STR_MOVSB],"%Dd%Dd%Id%Rl",si_base,di_base,decode.big_addr,DREG(TMPB));
++	dyn_check_bool_exception(DREG(TMPB));
++	gen_releasereg(DREG(TMPB));
++	// elements left, continue at this instruction after the cycles are handled
++	gen_dop_word(DOP_OR,decode.big_addr,DREG(ECX),DREG(ECX));
++	dyn_savestate(&save_info[used_save_info].state);
++	save_info[used_save_info].branch_pos=gen_create_branch_long(BR_NZ);
++	save_info[used_save_info].eip_change=decode.op_start-decode.code_start;
++	save_info[used_save_info].type=normal;
++	used_save_info++;
++}
++
+ static void dyn_string(STRING_OP op) {
+ 	DynReg * si_base=decode.segprefix ? decode.segprefix : DREG(DS);
+ 	DynReg * di_base=DREG(ES);
+ 	DynReg * tmp_reg;bool usesi;bool usedi;
++	if (decode.rep && (op==STR_MOVSB || op==STR_MOVSW || op==STR_MOVSD ||
++		op==STR_STOSB || op==STR_STOSW || op==STR_STOSD)) {
++		dyn_rep_string_call(op,si_base,di_base);
++		return;
++	}
+ 	gen_protectflags();
+ 	if (decode.rep) {
+ 		gen_dop_word_imm(DOP_SUB,true,DREG(CYCLES),decode.cycles);
+diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
+--- a/src/cpu/core_dynrec/operators.h
++++ b/src/cpu/core_dynrec/operators.h
+@@ -2190,109 +2190,7 @@ static void DRC_CALL_CONV dynrec_std(void) {
+ }
+ 
+ 
+-enum DrcStrOp { DRC_STR_MOVS, DRC_STR_LODS, DRC_STR_STOS };
+-
+-template <typename T> static INLINE T dyn_str_mem_read(PhysPt addr) {
+-	return sizeof(T)==1 ? mem_readb(addr) : sizeof(T)==2 ? mem_readw(addr) : mem_readd(addr);
+-}
+-template <typename T> static INLINE void dyn_str_mem_write(PhysPt addr,T val) {
+-	if (sizeof(T)==1) mem_writeb(addr,(Bit8u)val);
+-	else if (sizeof(T)==2) mem_writew(addr,(Bit16u)val);
+-	else mem_writed(addr,(Bit32u)val);
+-}
+-template <typename T> static INLINE T dyn_str_host_read(HostPt p) {
+-	return sizeof(T)==1 ? host_readb(p) : sizeof(T)==2 ? host_readw(p) : host_readd(p);
+-}
+-template <typename T> static INLINE void dyn_str_host_write(HostPt p,T val) {
+-	if (sizeof(T)==1) host_writeb(p,(Bit8u)val);
+-	else if (sizeof(T)==2) host_writew(p,(Bit16u)val);
+-	else host_writed(p,(Bit32u)val);
+-}
+-
+-// number of elements from base+index on that stay within the page
+-// and do not wrap the index register of the given mask
+-static INLINE Bitu dyn_str_run(PhysPt base,Bitu index,Bitu mask,Bits add,Bitu size) {
+-	Bitu ofs=(base+index)&4095;
+-	if (ofs+size>4096 || index+size-1>mask) return 0;
+-	Bitu page,wrap;
+-	if (add>0) {
+-		page=(4096-ofs)/size;
+-		wrap=(mask-(size-1)-index)/size+1;
+-	} else {
+-		page=ofs/size+1;
+-		wrap=index/size+1;
+-	}
+-	return page<wrap ? page : wrap;
+-}
+-
+-// string operation through the direct host pointers on runs of elements
+-// within a page, single elements through the generic memory access
+-template <typename T,typename I,DrcStrOp op>
+-static INLINE I dyn_string_op(I count,Bits add_index,PhysPt si_base,PhysPt di_base,I& si,I& di,T& acc) {
+-	I count_left;
+-	if (count<(Bitu)CPU_Cycles) {
+-		count_left=0;
+-	} else {
+-		count_left=(I)(count-CPU_Cycles);
+-		count=(I)CPU_Cycles;
+-		CPU_Cycles=0;
+-	}
+-	const Bitu mask=(I)~0;
+-	// add_index is cpu.direction, which is read directly as the signed parameter
+-	// may arrive zero-extended from the generated code (sparc64)
+-	add_index=cpu.direction*(Bits)sizeof(T);
+-	while (count>0) {
+-		Bitu n=count,rs=count,rd=count;
+-		HostPt src=NULL,dst=NULL;
+-		if (op!=DRC_STR_STOS) {
+-			rs=dyn_str_run(si_base,si,mask,add_index,sizeof(T));
+-			if (rs<n) n=rs;
+-			src=get_tlb_read(si_base+si);
+-			if (!src) n=0;
+-		}
+-		if (op!=DRC_STR_LODS) {
+-			rd=dyn_str_run(di_base,di,mask,add_index,sizeof(T));
+-			if (rd<n) n=rd;
+-			dst=get_tlb_write(di_base+di);
+-			if (!dst) n=0;
+-		}
+-		// ascending runs into handler memory as one block, from host memory
+-		if (!n && op!=DRC_STR_LODS && !dst && add_index>0 && (op==DRC_STR_STOS || src)) {
+-			Bitu r=count;
+-			if (rd<r) r=rd;
+-			if (op==DRC_STR_MOVS && rs<r) r=rs;
+-			PageHandler * handler=get_tlb_writehandler(di_base+di);
+-			if (r && (op==DRC_STR_MOVS ? handler->writeblock(di_base+di,src+(PhysPt)(si_base+si),r*sizeof(T)) :
+-				handler->fillblock(di_base+di,(Bit32u)acc,sizeof(T),r*sizeof(T)))) {
+-				if (op==DRC_STR_MOVS) si+=(I)(r*add_index);
+-				di+=(I)(r*add_index);
+-				count-=(I)r;
+-				continue;
+-			}
+-		}
+-		if (!n) {
+-			if (op==DRC_STR_MOVS) dyn_str_mem_write<T>(di_base+di,dyn_str_mem_read<T>(si_base+si));
+-			else if (op==DRC_STR_LODS) acc=dyn_str_mem_read<T>(si_base+si);
+-			else dyn_str_mem_write<T>(di_base+di,acc);
+-			if (op!=DRC_STR_STOS) si+=(I)add_index;
+-			if (op!=DRC_STR_LODS) di+=(I)add_index;
+-			count--;
+-			continue;
+-		}
+-		PhysPt sa=si_base+si,da=di_base+di;
+-		for (Bitu i=0;i<n;i++) {
+-			if (op==DRC_STR_MOVS) dyn_str_host_write<T>(dst+da,dyn_str_host_read<T>(src+sa));
+-			else if (op==DRC_STR_LODS) acc=dyn_str_host_read<T>(src+sa);
+-			else dyn_str_host_write<T>(dst+da,acc);
+-			sa+=(PhysPt)add_index;
+-			da+=(PhysPt)add_index;
+-		}
+-		if (op!=DRC_STR_STOS) si+=(I)(n*add_index);
+-		if (op!=DRC_STR_LODS) di+=(I)(n*add_index);
+-		count-=(I)n;
+-	}
+-	return count_left;
+-}
++#include "../string_runs.h"
+ 
+ static Bit16u DRC_CALL_CONV dynrec_movsb_word(Bit16u count,Bit16s add_index,PhysPt si_base,PhysPt di_base) DRC_FC;
+ static Bit16u DRC_CALL_CONV dynrec_movsb_word(Bit16u count,Bit16s add_index,PhysPt si_base,PhysPt di_base) {
+diff --git a/src/cpu/string_runs.h b/src/cpu/string_runs.h
+new file mode 100644
+--- /dev/null
++++ b/src/cpu/string_runs.h
+@@ -0,0 +1,161 @@
++/*
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License along
++ *  with this program; if not, write to the Free Software Foundation, Inc.,
++ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
++ */
++
++// string operations on runs of elements within a page, shared by the dynamic cores
++
++#ifndef DOSBOX_STRING_RUNS_H
++#define DOSBOX_STRING_RUNS_H
++
++#include "mem.h"
++#include "paging.h"
++#include "regs.h"
++#include "cpu.h"
++
++enum DrcStrOp { DRC_STR_MOVS, DRC_STR_LODS, DRC_STR_STOS };
++
++template <typename T> static INLINE T dyn_str_mem_read(PhysPt addr) {
++	return sizeof(T)==1 ? mem_readb(addr) : sizeof(T)==2 ? mem_readw(addr) : mem_readd(addr);
++}
++template <typename T> static INLINE void dyn_str_mem_write(PhysPt addr,T val) {
++	if (sizeof(T)==1) mem_writeb(addr,(Bit8u)val);
++	else if (sizeof(T)==2) mem_writew(addr,(Bit16u)val);
++	else mem_writed(addr,(Bit32u)val);
++}
++template <typename T> static INLINE bool dyn_str_mem_read_checked(PhysPt addr,T & val) {
++	Bit8u b; Bit16u w; Bit32u d;
++	bool fault;
++	if (sizeof(T)==1) { fault=mem_readb_checked(addr,&b); val=(T)b; }
++	else if (sizeof(T)==2) { fault=mem_readw_checked(addr,&w); val=(T)w; }
++	else { fault=mem_readd_checked(addr,&d); val=(T)d; }
++	return fault;
++}
++template <typename T> static INLINE bool dyn_str_mem_write_checked(PhysPt addr,T val) {
++	if (sizeof(T)==1) return mem_writeb_checked(addr,(Bit8u)val);
++	if (sizeof(T)==2) return mem_writew_checked(addr,(Bit16u)val);
++	return mem_writed_checked(addr,(Bit32u)val);
++}
++template <typename T> static INLINE T dyn_str_host_read(HostPt p) {
++	return sizeof(T)==1 ? host_readb(p) : sizeof(T)==2 ? host_readw(p) : host_readd(p);
++}
++template <typename T> static INLINE void dyn_str_host_write(HostPt p,T val) {
++	if (sizeof(T)==1) host_writeb(p,(Bit8u)val);
++	else if (sizeof(T)==2) host_writew(p,(Bit16u)val);
++	else host_writed(p,(Bit32u)val);
++}
++
++// number of elements from base+index on that stay within the page
++// and do not wrap the index register of the given mask
++static INLINE Bitu dyn_str_run(PhysPt base,Bitu index,Bitu mask,Bits add,Bitu size) {
++	Bitu ofs=(base+index)&4095;
++	if (ofs+size>4096 || index+size-1>mask) return 0;
++	Bitu page,wrap;
++	if (add>0) {
++		page=(4096-ofs)/size;
++		wrap=(mask-(size-1)-index)/size+1;
++	} else {
++		page=ofs/size+1;
++		wrap=index/size+1;
++	}
++	return page<wrap ? page : wrap;
++}
++
++// string operation through the direct host pointers on runs of elements
++// within a page, single elements through the generic memory access; with a
++// fault pointer the checked access stops before a faulting element and the
++// whole remaining count is returned
++template <typename T,typename I,DrcStrOp op>
++static INLINE I dyn_string_op(I count,Bits add_index,PhysPt si_base,PhysPt di_base,I& si,I& di,T& acc,bool * fault=NULL) {
++	I count_left;
++	if (count<(Bitu)CPU_Cycles) {
++		count_left=0;
++	} else {
++		count_left=(I)(count-CPU_Cycles);
++		count=(I)CPU_Cycles;
++		CPU_Cycles=0;
++	}
++	const Bitu mask=(I)~0;
++	// add_index is cpu.direction, which is read directly as the signed parameter
++	// may arrive zero-extended from the generated code (sparc64)
++	add_index=cpu.direction*(Bits)sizeof(T);
++	while (count>0) {
++		Bitu n=count,rs=count,rd=count;
++		HostPt src=NULL,dst=NULL;
++		if (op!=DRC_STR_STOS) {
++			rs=dyn_str_run(si_base,si,mask,add_index,sizeof(T));
++			if (rs<n) n=rs;
++			src=get_tlb_read(si_base+si);
++			if (!src) n=0;
++		}
++		if (op!=DRC_STR_LODS) {
++			rd=dyn_str_run(di_base,di,mask,add_index,sizeof(T));
++			if (rd<n) n=rd;
++			dst=get_tlb_write(di_base+di);
++			if (!dst) n=0;
++		}
++		// ascending runs into handler memory as one block, from host memory
++		if (!n && op!=DRC_STR_LODS && !dst && add_index>0 && (op==DRC_STR_STOS || src)) {
++			Bitu r=count;
++			if (rd<r) r=rd;
++			if (op==DRC_STR_MOVS && rs<r) r=rs;
++			PageHandler * handler=get_tlb_writehandler(di_base+di);
++			if (r && (op==DRC_STR_MOVS ? handler->writeblock(di_base+di,src+(PhysPt)(si_base+si),r*sizeof(T)) :
++				handler->fillblock(di_base+di,(Bit32u)acc,sizeof(T),r*sizeof(T)))) {
++				if (op==DRC_STR_MOVS) si+=(I)(r*add_index);
++				di+=(I)(r*add_index);
++				count-=(I)r;
++				continue;
++			}
++		}
++		if (!n && fault) {
++			T val=acc;
++			if ((op!=DRC_STR_STOS && dyn_str_mem_read_checked<T>(si_base+si,val)) ||
++				(op!=DRC_STR_LODS && dyn_str_mem_write_checked<T>(di_base+di,val))) {
++				*fault=true;
++				return (I)(count+count_left);
++			}
++			if (op==DRC_STR_LODS) acc=val;
++			if (op!=DRC_STR_STOS) si+=(I)add_index;
++			if (op!=DRC_STR_LODS) di+=(I)add_index;
++			count--;
++			continue;
++		}
++		if (!n) {
++			if (op==DRC_STR_MOVS) dyn_str_mem_write<T>(di_base+di,dyn_str_mem_read<T>(si_base+si));
++			else if (op==DRC_STR_LODS) acc=dyn_str_mem_read<T>(si_base+si);
++			else dyn_str_mem_write<T>(di_base+di,acc);
++			if (op!=DRC_STR_STOS) si+=(I)add_index;
++			if (op!=DRC_STR_LODS) di+=(I)add_index;
++			count--;
++			continue;
++		}
++		PhysPt sa=si_base+si,da=di_base+di;
++		for (Bitu i=0;i<n;i++) {
++			if (op==DRC_STR_MOVS) dyn_str_host_write<T>(dst+da,dyn_str_host_read<T>(src+sa));
++			else if (op==DRC_STR_LODS) acc=dyn_str_host_read<T>(src+sa);
++			else dyn_str_host_write<T>(dst+da,acc);
++			sa+=(PhysPt)add_index;
++			da+=(PhysPt)add_index;
++		}
++		if (op!=DRC_STR_STOS) si+=(I)(n*add_index);
++		if (op!=DRC_STR_LODS) di+=(I)(n*add_index);
++		count-=(I)n;
++	}
++	return count_left;
++}
++
++#endif

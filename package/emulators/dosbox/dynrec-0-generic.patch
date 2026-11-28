@@ -6,7 +6,7 @@
 
 dynrec: generic support for 64-bit, big-endian and strict alignment hosts, and performance improvements
 
-Shared code for the alpha, mips64, sparc64 and PowerPC backends:
+Shared code for the alpha, MIPS, RISC-V, sparc64 and PowerPC backends:
 
 - 64-bit big-endian host fixes: core_dynrec.callback is Bit32u as written
   by generated code, lower 32bit of cpu.direction, lflags.type and
@@ -32,6 +32,21 @@ Shared code for the alpha, mips64, sparc64 and PowerPC backends:
   skipped once it is replaced), FPU arithmetic (DRC_USE_INLINE_FPU_ARITH)
   and FPU stack, register moves and m32/m64 loads/stores (DRC_USE_INLINE_FPU)
 - optional perf map of the generated blocks with DOSBOX_PERF_MAP set
+- block link lists doubly linked, unlinking without searching; links to
+  computed targets are not patched, each miss would cost two instruction
+  cache flushes
+- backend hook for a direct mapped table of computed jump targets checked
+  by the generated code when link[0] misses (DRC_USE_IND_TABLE,
+  gen_ind_jump), enabled for mips64, mipsel and riscv64
+- in 32-bit code the segment bases at translation are folded into the
+  address displacements, the first use of a segment in a block checks its
+  base and a change translates the block again without constant bases
+- the lazy flags type is stored inside the replaceable call stanza where
+  it fits, so it is dropped together with flags found unneeded
+- x87 memory operands of the arithmetic forms, FILD and FIST through the
+  inline TLB path, PUSHA/POPA directly on the host page of the stack frame
+- target selection and header list for the shared MIPS (risc_mips.h) and
+  the RISC-V (risc_riscv64.h) backends
 - PAGESIZE config.h template
 - shared parts of the PowerPC backends: write map accesses on big-endian
   hosts, little-endian access to guest immediates (gen_add_LE,
@@ -73,6 +88,14 @@ diff --git a/include/paging.h b/include/paging.h
  	Bitu flags;
  };
  
+@@ -90,6 +95,7 @@ void PAGING_ClearTLB(void);
+ void PAGING_LinkPage(Bitu lin_page,Bitu phys_page);
+ void PAGING_LinkPage_ReadOnly(Bitu lin_page,Bitu phys_page);
+ void PAGING_UnlinkPages(Bitu lin_page,Bitu pages);
++void PAGING_UnlinkPhysPage(Bitu phys_page);
+ /* This maps the page directly, only use when paging is disabled */
+ void PAGING_MapPage(Bitu lin_page,Bitu phys_page);
+ bool PAGING_MakePhysPage(Bitu & page);
 diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
 --- a/src/cpu/core_dynrec.cpp
 +++ b/src/cpu/core_dynrec.cpp
@@ -83,7 +106,15 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
   *
   *  This program is free software; you can redistribute it and/or modify
   *  it under the terms of the GNU General Public License as published by
-@@ -32,6 +33,8 @@
+@@ -23,6 +24,7 @@
+ #if (C_DYNREC)
+ 
+ #include <assert.h>
++#include <unordered_set>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -32,6 +34,8 @@
  #if defined (WIN32)
  #include <windows.h>
  #include <winbase.h>
@@ -92,12 +123,23 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
  #endif
  
  #if (C_HAVE_MPROTECT)
-@@ -124,21 +127,70 @@ static void IllegalOptionDynrec(const char* msg) {
+@@ -113,7 +117,8 @@ enum BlockReturn {
+ #endif
+ 	BR_Iret,
+ 	BR_CallBack,
+-	BR_SMCBlock
++	BR_SMCBlock,
++	BR_SegChange
+ };
+ 
+ // identificator to signal self-modification of the currently executed block
+@@ -124,32 +129,102 @@ static void IllegalOptionDynrec(const char* msg) {
  	E_Exit("DynrecCore: illegal option in %s",msg);
  }
  
 +#define X86			0x01
 +#define X86_64		0x02
++#undef MIPSEL
 +#define MIPSEL		0x03
 +#define ARMV4LE		0x04
 +#define POWERPC		0x06
@@ -105,9 +147,10 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
 +#define SPARC64		0x09
 +#define ALPHA		0x0a
 +#define MIPS64		0x0b
++#define RISCV64		0x0c
 +
 +// backend configuration needed before the backend is included
-+#if C_TARGETCPU == SPARC64 || C_TARGETCPU == ALPHA || C_TARGETCPU == MIPS64
++#if C_TARGETCPU == SPARC64 || C_TARGETCPU == ALPHA || C_TARGETCPU == MIPS64 || C_TARGETCPU == MIPSEL || C_TARGETCPU == RISCV64
 +// the code cache is placed by the backend
 +#define DRC_CACHE_ALLOC
 +// protected_regs is indexed by host register number
@@ -119,15 +162,21 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
 +#endif
 +
 +// link jumps are patched to direct jumps of this many bytes by the backend
-+#if C_TARGETCPU == MIPS64
++#if C_TARGETCPU == MIPS64 || C_TARGETCPU == MIPSEL
 +#define DRC_USE_LINK_PATCH
 +#define DRC_LINK_PATCH_SIZE 8
 +#elif C_TARGETCPU == ALPHA
 +#define DRC_USE_LINK_PATCH
 +#define DRC_LINK_PATCH_SIZE 4
-+#elif C_TARGETCPU == SPARC64
++#elif C_TARGETCPU == SPARC64 || C_TARGETCPU == RISCV64
 +#define DRC_USE_LINK_PATCH
 +#define DRC_LINK_PATCH_SIZE 8
++#endif
++
++// computed control transfers continue through a global table of targets,
++// the backend provides gen_ind_jump()
++#if C_TARGETCPU == RISCV64 || C_TARGETCPU == MIPS64 || C_TARGETCPU == MIPSEL
++#define DRC_USE_IND_TABLE
 +#endif
 +
  static struct {
@@ -170,7 +219,11 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
  
  #if C_TARGETCPU == X86_64
  #include "core_dynrec/risc_x64.h"
-@@ -150,6 +202,19 @@ static struct {
+ #elif C_TARGETCPU == X86
+ #include "core_dynrec/risc_x86.h"
+-#elif C_TARGETCPU == MIPSEL
+-#include "core_dynrec/risc_mipsel32.h"
+ #elif C_TARGETCPU == ARMV4LE
  #include "core_dynrec/risc_armv4le.h"
  #elif C_TARGETCPU == POWERPC
  #include "core_dynrec/risc_ppc.h"
@@ -180,8 +233,10 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
 +#include "core_dynrec/risc_sparc64.h"
 +#elif C_TARGETCPU == ALPHA
 +#include "core_dynrec/risc_alpha.h"
-+#elif C_TARGETCPU == MIPS64
-+#include "core_dynrec/risc_mips64.h"
++#elif C_TARGETCPU == MIPS64 || C_TARGETCPU == MIPSEL
++#include "core_dynrec/risc_mips.h"
++#elif C_TARGETCPU == RISCV64
++#include "core_dynrec/risc_riscv64.h"
 +#endif
 +
 +#if !defined(WORDS_BIGENDIAN)
@@ -190,7 +245,7 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
  #endif
  
  #include "core_dynrec/decoder.h"
-@@ -164,7 +229,10 @@ CacheBlockDynRec * LinkBlocks(BlockReturn ret) {
+@@ -164,8 +239,14 @@ CacheBlockDynRec * LinkBlocks(BlockReturn ret) {
  		block=temp_handler->FindCacheBlock(temp_ip & 4095);
  		if (!block) return NULL;
  
@@ -200,8 +255,48 @@ diff --git a/src/cpu/core_dynrec.cpp b/src/cpu/core_dynrec.cpp
 +		cache.block.running->Unlink(ret==BR_Link2);
 +		cache.block.running->link_ip=temp_ip;
  		cache.block.running->LinkTo(ret==BR_Link2,block);
++#if defined(DRC_USE_IND_TABLE)
++		dyn_ind_insert(temp_ip,block);
++#endif
  		return block;
  	}
+ 	return NULL;
+@@ -285,6 +366,13 @@ run_block:
+ 			return CPU_Core_Full_Run();
+ #endif
+ 
++		case BR_SegChange:
++			// a constant segment base changed, translate the block again without them
++			dyn_segconst_off.insert((Bit32u)((cache.block.running->page.handler->GetPhysPage()<<12)|
++				cache.block.running->page.start));
++			cache.block.running->Clear();
++			break;
++
+ 		case BR_Link1:
+ 		case BR_Link2:
+ 			block=LinkBlocks(ret);
+diff --git a/src/cpu/core_dynrec/Makefile.am b/src/cpu/core_dynrec/Makefile.am
+--- a/src/cpu/core_dynrec/Makefile.am
++++ b/src/cpu/core_dynrec/Makefile.am
+@@ -1,5 +1,5 @@
+ noinst_HEADERS = cache.h decoder.h decoder_basic.h decoder_opcodes.h \
+-                 dyn_fpu.h operators.h risc_x64.h risc_x86.h risc_mipsel32.h \
++                 dyn_fpu.h operators.h risc_x64.h risc_x86.h risc_mips.h \
+                  risc_armv4le.h risc_armv4le-common.h \
+                  risc_armv4le-s3.h risc_armv4le-o3.h risc_armv4le-thumb.h \
+                  risc_armv4le-thumb-iw.h risc_armv4le-thumb-niw.h
+diff --git a/src/cpu/core_dynrec/Makefile.in b/src/cpu/core_dynrec/Makefile.in
+--- a/src/cpu/core_dynrec/Makefile.in
++++ b/src/cpu/core_dynrec/Makefile.in
+@@ -249,7 +249,7 @@ top_build_prefix = @top_build_prefix@
+ top_builddir = @top_builddir@
+ top_srcdir = @top_srcdir@
+ noinst_HEADERS = cache.h decoder.h decoder_basic.h decoder_opcodes.h \
+-                 dyn_fpu.h operators.h risc_x64.h risc_x86.h risc_mipsel32.h \
++                 dyn_fpu.h operators.h risc_x64.h risc_x86.h risc_mips.h \
+                  risc_armv4le.h risc_armv4le-common.h \
+                  risc_armv4le-s3.h risc_armv4le-o3.h risc_armv4le-thumb.h \
+                  risc_armv4le-thumb-iw.h risc_armv4le-thumb-niw.h
 diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
 --- a/src/cpu/core_dynrec/cache.h
 +++ b/src/cpu/core_dynrec/cache.h
@@ -212,7 +307,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
   *
   *  This program is free software; you can redistribute it and/or modify
   *  it under the terms of the GNU General Public License as published by
-@@ -19,10 +20,19 @@
+@@ -19,18 +20,36 @@
  
  class CodePageHandlerDynRec;	// forward
  
@@ -232,9 +327,13 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  	// link this cache block to another block, index specifies the code
  	// path (always zero for unconditional links, 0/1 for conditional ones
  	void LinkTo(Bitu index,CacheBlockDynRec * toblock) {
-@@ -30,7 +40,13 @@ public:
+ 		assert(toblock);
  		link[index].to=toblock;
- 		link[index].next=toblock->link[index].from;	// set target block
+-		link[index].next=toblock->link[index].from;	// set target block
++		// doubly linked from list of the target, unlinking needs no search
++		link[index].next=toblock->link[index].from;
++		if (link[index].next) link[index].next->link[index].prev=&link[index].next;
++		link[index].prev=&toblock->link[index].from;
  		toblock->link[index].from=this;				// remember who links me
 +#if defined(DRC_USE_LINK_PATCH)
 +		if (link[index].site)
@@ -246,10 +345,11 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  	struct {
  		Bit16u start,end;		// where in the page is the original code
  		CodePageHandlerDynRec * handler;			// page containing this code
-@@ -53,7 +69,13 @@ public:
+@@ -53,10 +72,62 @@ public:
  		CacheBlockDynRec * to;		// this block can transfer control to the to-block
  		CacheBlockDynRec * next;
  		CacheBlockDynRec * from;	// the from-block can transfer control to this block
++		CacheBlockDynRec * * prev;	// pointer pointing at this block in the from list
 +#if defined(DRC_USE_LINK_PATCH)
 +		Bit8u * site;			// jump through to, patched to a direct jump when linked
 +		bool patched;
@@ -257,10 +357,58 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
 +#endif
  	} link[2];	// maximal two links (conditional jumps)
 +	PhysPt link_ip;		// linear target link[0] was made for, for computed targets
++#if defined(DRC_USE_IND_TABLE)
++	Bitu ind_slot;		// slot+1 of this block in the computed target table, 0 if none
++#endif
  	CacheBlockDynRec * crossblock;
  };
  
-@@ -145,7 +167,7 @@ public:
++#if defined(DRC_USE_IND_TABLE)
++// computed jump targets by linear address, looked up by the generated code,
++// direct mapped; the size is a mask immediate of the backend
++#if !defined(DYN_IND_SIZE)
++#define DYN_IND_SIZE 2048
++#endif
++static struct {
++	PhysPt * ip;		// an invalid slot holds an ip that does not hash to it
++	Bit8u * * code;
++	CacheBlockDynRec * * block;
++} dyn_ind;
++
++static void dyn_ind_reset(void) {
++	if (!dyn_ind.ip) {
++		dyn_ind.ip=new PhysPt[DYN_IND_SIZE];
++		dyn_ind.code=new Bit8u*[DYN_IND_SIZE];
++		dyn_ind.block=new CacheBlockDynRec*[DYN_IND_SIZE];
++	}
++	for (Bitu i=0;i<DYN_IND_SIZE;i++) {
++		dyn_ind.ip[i]=(PhysPt)(i^1);
++		dyn_ind.code[i]=0;
++		dyn_ind.block[i]=0;
++	}
++}
++
++static void dyn_ind_remove(Bitu slot) {
++	dyn_ind.ip[slot]=(PhysPt)(slot^1);
++	dyn_ind.block[slot]->ind_slot=0;
++	dyn_ind.block[slot]=0;
++}
++
++static void dyn_ind_insert(PhysPt ip,CacheBlockDynRec * block) {
++	Bitu slot=ip&(DYN_IND_SIZE-1);
++	if (block->ind_slot) dyn_ind_remove(block->ind_slot-1);
++	if (dyn_ind.block[slot]) dyn_ind_remove(slot);
++	dyn_ind.ip[slot]=ip;
++	dyn_ind.code[slot]=block->cache.start;
++	dyn_ind.block[slot]=block;
++	block->ind_slot=slot+1;
++}
++#endif
++
+ static struct {
+ 	struct {
+ 		CacheBlockDynRec * first;		// the first cache block in the list
+@@ -145,7 +216,7 @@ public:
  		if (host_readb(hostmem+addr)==(Bit8u)val) return;
  		host_writeb(hostmem+addr,val);
  		// see if there's code where we are writing to
@@ -269,7 +417,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  			if (active_blocks) return;		// still some blocks in this page
  			active_count--;
  			if (!active_count) Release();	// delay page releasing until active_count is zero
-@@ -171,7 +193,7 @@ public:
+@@ -171,7 +242,7 @@ public:
  			invalidation_map=(Bit8u*)malloc(4096);
  			memset(invalidation_map,0,4096);
  		}
@@ -278,7 +426,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  		host_writew(&invalidation_map[addr],
  			host_readw(&invalidation_map[addr])+0x101);
  #else
-@@ -193,7 +215,7 @@ public:
+@@ -193,7 +264,7 @@ public:
  			invalidation_map=(Bit8u*)malloc(4096);
  			memset(invalidation_map,0,4096);
  		}
@@ -287,7 +435,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  		host_writed(&invalidation_map[addr],
  			host_readd(&invalidation_map[addr])+0x1010101);
  #else
-@@ -240,7 +262,7 @@ public:
+@@ -240,7 +311,7 @@ public:
  				invalidation_map=(Bit8u*)malloc(4096);
  				memset(invalidation_map,0,4096);
  			}
@@ -296,7 +444,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  			host_writew(&invalidation_map[addr],
  				host_readw(&invalidation_map[addr])+0x101);
  #else
-@@ -269,7 +291,7 @@ public:
+@@ -269,7 +340,7 @@ public:
  				invalidation_map=(Bit8u*)malloc(4096);
  				memset(invalidation_map,0,4096);
  			}
@@ -305,7 +453,16 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  			host_writed(&invalidation_map[addr],
  				host_readd(&invalidation_map[addr])+0x1010101);
  #else
-@@ -372,11 +394,11 @@ public:
+@@ -337,7 +408,7 @@ public:
+ 
+ 	void Release(void) {
+ 		MEM_SetPageHandler(phys_page,1,old_pagehandler);	// revert to old handler
+-		PAGING_ClearTLB();
++		PAGING_UnlinkPhysPage(phys_page);
+ 
+ 		// remove page from the lists
+ 		if (prev) prev->next=next;
+@@ -372,13 +443,16 @@ public:
  		return 0;	// none found
  	}
  
@@ -318,8 +475,13 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
 +	HostPt GetHostWritePt(Bitu phys_page) {
  		return GetHostReadPt( phys_page );
  	}
++	Bitu GetPhysPage(void) {
++		return phys_page;
++	}
  public:
-@@ -392,7 +414,7 @@ private:
+ 	// the write map, there are write_map[i] cache blocks that cover the byte at address i
+ 	Bit8u write_map[4096];
+@@ -392,7 +466,7 @@ private:
  
  	Bitu active_blocks;		// the number of cache blocks in this page
  	Bitu active_count;		// delaying parameter to not immediately release a page
@@ -328,29 +490,21 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  	Bitu phys_page;
  };
  
-@@ -412,6 +434,33 @@ static CacheBlockDynRec * cache_getblock(void) {
+@@ -412,6 +486,25 @@ static CacheBlockDynRec * cache_getblock(void) {
  	return ret;
  }
  
 +void CacheBlockDynRec::Unlink(Bitu ind) {
 +	if (link[ind].to==&link_blocks[ind]) return;
-+	// not linked to the standard linkcode, find the block that links to this block
-+	CacheBlockDynRec * * wherelink=&link[ind].to->link[ind].from;
-+	while (*wherelink != this && *wherelink) {
-+		wherelink = &(*wherelink)->link[ind].next;
-+	}
-+	// now remove the link
-+	if(*wherelink)
-+		*wherelink = (*wherelink)->link[ind].next;
-+	else {
-+		LOG(LOG_CPU,LOG_ERROR)("Cache anomaly. please investigate");
-+	}
++	*link[ind].prev=link[ind].next;
++	if (link[ind].next) link[ind].next->link[ind].prev=link[ind].prev;
 +	ResetLink(ind);
 +}
 +
 +void CacheBlockDynRec::ResetLink(Bitu ind) {
 +	link[ind].to=&link_blocks[ind];
 +	link[ind].next=0;
++	link[ind].prev=0;
 +#if defined(DRC_USE_LINK_PATCH)
 +	if (link[ind].patched) {
 +		gen_link_unpatch(link[ind].site,link[ind].saved);
@@ -362,7 +516,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  void CacheBlockDynRec::Clear(void) {
  	Bitu ind;
  	// check if this is not a cross page block
-@@ -421,25 +470,12 @@ void CacheBlockDynRec::Clear(void) {
+@@ -421,26 +514,16 @@ void CacheBlockDynRec::Clear(void) {
  		while (fromlink) {
  			CacheBlockDynRec * nextlink=fromlink->link[ind].next;
  			// clear the next-link and let the block point to the standard linkcode
@@ -389,9 +543,13 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
 +		Unlink(ind);
 +	} else
  		cache_addunusedblock(this);
++#if defined(DRC_USE_IND_TABLE)
++	if (ind_slot) dyn_ind_remove(ind_slot-1);
++#endif
  	if (crossblock) {
  		// clear out the crossblock (in the page before) as well
-@@ -464,7 +500,7 @@ static CacheBlockDynRec * cache_openblock(void) {
+ 		crossblock->crossblock=0;
+@@ -464,7 +547,7 @@ static CacheBlockDynRec * cache_openblock(void) {
  	// check for enough space in this block
  	Bitu size=block->cache.size;
  	CacheBlockDynRec * nextblock=block->cache.next;
@@ -400,7 +558,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  		block->Clear();
  	// block size must be at least CACHE_MAXSIZE
  	while (size<CACHE_MAXSIZE) {
-@@ -473,7 +509,7 @@ static CacheBlockDynRec * cache_openblock(void) {
+@@ -473,7 +556,7 @@ static CacheBlockDynRec * cache_openblock(void) {
  		// merge blocks
  		size+=nextblock->cache.size;
  		CacheBlockDynRec * tempblock=nextblock->cache.next;
@@ -409,7 +567,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  			nextblock->Clear();
  		// block is free now
  		cache_addunusedblock(nextblock);
-@@ -483,6 +519,13 @@ skipresize:
+@@ -483,6 +566,13 @@ skipresize:
  	// adjust parameters and open this block
  	block->cache.size=size;
  	block->cache.next=nextblock;
@@ -423,10 +581,12 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  	cache.pos=block->cache.start;
  	return block;
  }
-@@ -496,12 +539,13 @@ static void cache_closeblock(void) {
+@@ -496,12 +586,15 @@ static void cache_closeblock(void) {
  	block->link[1].from=0;
  	block->link[0].next=0;
  	block->link[1].next=0;
++	block->link[0].prev=0;
++	block->link[1].prev=0;
 +	block->link_ip=0;
  	// close the block with correct alignment
  	Bitu written=(Bitu)(cache.pos-block->cache.start);
@@ -439,7 +599,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  	} else {
  		Bitu new_size;
  		Bitu left=block->cache.size-written;
-@@ -553,12 +597,17 @@ static INLINE void cache_addq(Bit64u val) {
+@@ -553,12 +646,17 @@ static INLINE void cache_addq(Bit64u val) {
  
  static void dyn_return(BlockReturn retcode,bool ret_exception);
  static void dyn_run_code(void);
@@ -458,7 +618,17 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  #define PAGESIZE_TEMP 4096
  #endif
  
-@@ -585,7 +634,9 @@ static void cache_init(bool enable) {
+@@ -575,6 +673,9 @@ static void cache_init(bool enable) {
+ 			cache_blocks=(CacheBlockDynRec*)malloc(CACHE_BLOCKS*sizeof(CacheBlockDynRec));
+ 			if(!cache_blocks) E_Exit("Allocating cache_blocks has failed");
+ 			memset(cache_blocks,0,sizeof(CacheBlockDynRec)*CACHE_BLOCKS);
++#if defined(DRC_USE_IND_TABLE)
++			dyn_ind_reset();
++#endif
+ 			cache.block.free=&cache_blocks[0];
+ 			// initialize the cache blocks
+ 			for (i=0;i<CACHE_BLOCKS-1;i++) {
+@@ -585,7 +686,9 @@ static void cache_init(bool enable) {
  		}
  		if (cache_code_start_ptr==NULL) {
  			// allocate the code cache memory
@@ -469,7 +639,7 @@ diff --git a/src/cpu/core_dynrec/cache.h b/src/cpu/core_dynrec/cache.h
  			cache_code_start_ptr=(Bit8u*)VirtualAlloc(0,CACHE_TOTAL+CACHE_MAXSIZE+PAGESIZE_TEMP-1+PAGESIZE_TEMP,
  				MEM_COMMIT,PAGE_EXECUTE_READWRITE);
  			if (!cache_code_start_ptr)
-@@ -614,18 +665,27 @@ static void cache_init(bool enable) {
+@@ -614,18 +717,27 @@ static void cache_init(bool enable) {
  		}
  		// setup the default blocks for block linkage returns
  		cache.pos=&cache_code_link_blocks[0];
@@ -513,7 +683,18 @@ diff --git a/src/cpu/core_dynrec/decoder.h b/src/cpu/core_dynrec/decoder.h
   *
   *  This program is free software; you can redistribute it and/or modify
   *  it under the terms of the GNU General Public License as published by
-@@ -590,12 +591,12 @@ restart_prefix:
+@@ -41,6 +42,10 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
+ 	decode.page.wmap=codepage->write_map;
+ 	decode.page.invmap=codepage->invalidation_map;
+ 	decode.page.first=start >> 12;
++	// 16-bit code reloads segments often and has short blocks, the checks do not pay off there
++	decode.segconst=cpu.code.big && !dyn_segconst_off.count((Bit32u)((codepage->GetPhysPage()<<12)|(start&4095)));
++	decode.seg_guarded=0;
++	decode.seg_loaded=0;
+ 	decode.active_block=decode.block=cache_openblock();
+ 	decode.block->page.start=(Bit16u)decode.page.index;
+ 	codepage->AddCacheBlock(decode.block);
+@@ -590,12 +595,12 @@ restart_prefix:
  	// link to next block because the maximal number of opcodes has been reached
  	dyn_set_eip_end();
  	dyn_reduce_cycles();
@@ -538,7 +719,27 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
   *
   *  This program is free software; you can redistribute it and/or modify
   *  it under the terms of the GNU General Public License as published by
-@@ -229,7 +230,7 @@ static Bit16u decode_fetchw(void) {
+@@ -104,6 +105,9 @@ static struct DynDecode {
+ 	Bitu cycles;			// number cycles used by currently translated code
+ 	bool seg_prefix_used;	// segment overridden
+ 	Bit8u seg_prefix;		// segment prefix (if seg_prefix_used==true)
++	bool segconst;			// segment bases are folded into addresses as constants
++	Bitu seg_guarded;		// segments with a checked constant base
++	Bitu seg_loaded;		// segments loaded in the block, no longer constant
+ 
+ 	// block that contains the first instruction translated
+ 	CacheBlockDynRec * block;
+@@ -128,6 +132,9 @@ static struct DynDecode {
+ 	} modrm;
+ } decode;
+ 
++// blocks whose constant segment base check failed, by physical page and offset
++static std::unordered_set<Bit32u> dyn_segconst_off;
++
+ 
+ static bool MakeCodePage(Bitu lin_addr,CodePageHandlerDynRec * &cph) {
+ 	Bit8u rdval;
+@@ -229,7 +236,7 @@ static Bit16u decode_fetchw(void) {
  		val|=decode_fetchb() << 8;
  		return val;
  	}
@@ -547,7 +748,7 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  	decode.code+=2;decode.page.index+=2;
  	return mem_readw(decode.code-2);
  }
-@@ -243,7 +244,7 @@ static Bit32u decode_fetchd(void) {
+@@ -243,7 +250,7 @@ static Bit32u decode_fetchd(void) {
  		return val;
          /* Advance to the next page */
  	}
@@ -556,7 +757,7 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  	decode.code+=4;decode.page.index+=4;
  	return mem_readd(decode.code-4);
  }
-@@ -279,8 +280,8 @@ static void INLINE decode_increase_wmapmask(Bitu size) {
+@@ -279,8 +286,8 @@ static void INLINE decode_increase_wmapmask(Bitu size) {
  	// update mask entries
  	switch (size) {
  		case 1 : activecb->cache.wmapmask[mapidx]+=0x01; break;
@@ -567,7 +768,7 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  	}
  }
  
-@@ -494,7 +495,6 @@ static INLINE void dyn_set_eip_end(HostReg reg,Bit32u imm=0) {
+@@ -494,7 +501,6 @@ static INLINE void dyn_set_eip_end(HostReg reg,Bit32u imm=0) {
  	gen_mov_word_to_reg(reg,&reg_eip,true); //get_extend_word will mask off the upper bits
  	//gen_mov_word_to_reg(reg,&reg_eip,decode.big_op);
  	gen_add_imm(reg,(Bit32u)(decode.code-decode.code_start+imm));
@@ -575,14 +776,33 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  }
  
  
-@@ -631,6 +631,31 @@ static void dyn_return(BlockReturn retcode,bool ret_exception=false) {
+@@ -598,8 +604,15 @@ static DRC_PTR_SIZE_IM INLINE gen_call_function_mm(void * func,Bitu op1,Bitu op2
+ 
+ 
+ 
+-enum save_info_type {db_exception, cycle_check, string_break};
++enum save_info_type {db_exception, cycle_check, string_break, seg_change};
++
+ 
++// leave the block before the instruction whose constant segment base changed
++static BlockReturn DynRunSegChange(Bit32u eip_add,Bit32u cycle_sub) {
++	reg_eip+=eip_add;
++	CPU_Cycles-=cycle_sub;
++	return BR_SegChange;
++}
+ 
+ // function that is called on exceptions
+ static BlockReturn DynRunException(Bit32u eip_add,Bit32u cycle_sub) {
+@@ -631,6 +644,37 @@ static void dyn_return(BlockReturn retcode,bool ret_exception=false) {
  	gen_return_function();
  }
  
 +// jump to the block link[index] points to; the jump may be patched later
-+static void dyn_jmp_link(Bitu index) {
++// links to computed targets change with the target and are not patched,
++// relinking them then needs no instruction cache flush
++static void dyn_jmp_link(Bitu index,bool patchable=true) {
 +#if defined(DRC_USE_LINK_PATCH)
-+	decode.block->link[index].site=cache.pos;
++	decode.block->link[index].site=patchable ? cache.pos : NULL;
 +#endif
 +	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.start));
 +}
@@ -596,8 +816,12 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
 +	gen_mov_word_to_reg(FC_OP2,&decode.block->link_ip,true);
 +	gen_set_condition(FC_RETOP,FC_OP1,FC_OP2,DRC_COND_NE);
 +	DRC_PTR_SIZE_IM miss=gen_create_branch_on_nonzero(FC_RETOP,true);
-+	dyn_jmp_link(0);
++	dyn_jmp_link(0,false);
 +	gen_fill_branch(miss);
++#if defined(DRC_USE_IND_TABLE)
++	// second level: global table of computed targets
++	gen_ind_jump(FC_OP1);
++#endif
 +	dyn_return(BR_Link1);
 +#else
 +	dyn_return(BR_Normal);
@@ -607,7 +831,18 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  static void dyn_run_code(void) {
  	gen_run_code();
  	gen_return_function();
-@@ -664,12 +689,34 @@ static void dyn_fill_blocks(void) {
+@@ -658,18 +702,45 @@ static void dyn_fill_blocks(void) {
+ 				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
+ 				dyn_return(BR_Cycles);
+ 				break;
++			case seg_change:
++				decode.cycles=save_info_dynrec[sct].cycles;
++				gen_call_function_II((void *)&DynRunSegChange,save_info_dynrec[sct].eip_change,save_info_dynrec[sct].cycles);
++				dyn_return(BR_SegChange,true);
++				break;
+ 		}
+ 	}
+ 	used_save_info_dynrec=0;
  }
  
  
@@ -642,7 +877,35 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  }
  
  
-@@ -754,47 +801,67 @@ bool DRC_CALL_CONV mem_writed_checked_drc(PhysPt address,Bit32u val) {
+@@ -685,6 +756,27 @@ static void dyn_check_exception(HostReg reg) {
+ 	used_save_info_dynrec++;
+ }
+ 
++// in 32-bit code the segment base at translation is added to imm as constant,
++// checked once per block before its first use; false if it is not constant
++static bool dyn_seg_fold(Bit8u seg,Bits &imm) {
++	Bitu bit=1<<seg;
++	if (!decode.segconst || (decode.seg_loaded & bit)) return false;
++	Bit32u base=(Bit32u)Segs.phys[seg];
++	if (!(decode.seg_guarded & bit)) {
++		decode.seg_guarded|=bit;
++		MOV_SEG_PHYS_TO_HOST_REG(TEMP_REG_DRC,seg);
++		if (base) gen_add_imm(TEMP_REG_DRC,(Bit32u)-(Bit32s)base);
++		save_info_dynrec[used_save_info_dynrec].branch_pos=gen_create_branch_long_nonzero(TEMP_REG_DRC,true);
++		if (!decode.cycles) decode.cycles++;
++		save_info_dynrec[used_save_info_dynrec].cycles=decode.cycles;
++		save_info_dynrec[used_save_info_dynrec].eip_change=decode.op_start-decode.code_start;
++		save_info_dynrec[used_save_info_dynrec].type=seg_change;
++		used_save_info_dynrec++;
++	}
++	imm+=(Bit32s)base;
++	return true;
++}
++
+ 
+ 
+ bool DRC_CALL_CONV mem_readb_checked_drc(PhysPt address) DRC_FC;
+@@ -754,47 +846,67 @@ bool DRC_CALL_CONV mem_writed_checked_drc(PhysPt address,Bit32u val) {
  
  // functions that enable access to the memory
  
@@ -710,9 +973,25 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  }
  
  
-@@ -987,10 +1054,10 @@ skip_extend_word:
+@@ -945,7 +1057,10 @@ static void dyn_fill_ea(HostReg ea_reg,bool addseg=true) {
+ skip_extend_word:
+ 		if (addseg) {
+ 			// add the physical segment value if requested
+-			ADD_SEG_PHYS_TO_HOST_REG(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base));
++			Bits sb=0;
++			if (dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),sb)) {
++				if (sb) gen_add_imm(ea_reg,(Bit32u)sb);
++			} else ADD_SEG_PHYS_TO_HOST_REG(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base));
+ 		}
+ 	} else {
+ 		Bits imm=0;
+@@ -985,27 +1100,29 @@ skip_extend_word:
+ 						// try to get a pointer to the next dword code position
+ 						if (decode_fetchd_imm(val)) {
  							// succeeded, use the pointer to avoid code invalidation
- 							if (!addseg) {
+-							if (!addseg) {
++							Bits sb=0;
++							if (!addseg || dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),sb)) {
  								if (!scaled_reg_used) {
 -									gen_mov_word_to_reg(ea_reg,(void*)val,true);
 +									gen_mov_LE_word_to_reg(ea_reg,(void*)val,true);
@@ -721,9 +1000,10 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
 -									gen_add(ea_reg,(void*)val);
 +									gen_add_LE(ea_reg,(void*)val);
  								}
++								if (sb) gen_add_imm(ea_reg,(Bit32u)sb);
  							} else {
  								if (!scaled_reg_used) {
-@@ -998,7 +1065,7 @@ skip_extend_word:
+ 									MOV_SEG_PHYS_TO_HOST_REG(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base));
  								} else {
  									DYN_LEA_SEG_PHYS_REG_VAL(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base),scaled_reg,scale,0);
  								}
@@ -732,8 +1012,21 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  							}
  							return;
  						}
-@@ -1039,10 +1106,10 @@ skip_extend_word:
- 						if (!addseg) {
+ 						// couldn't get a pointer, use the current value
+ 						imm=(Bit32s)val;
+ 
+-						if (!addseg) {
++						if (!addseg || dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),imm)) {
+ 							if (!scaled_reg_used) {
+ 								gen_mov_dword_to_reg_imm(ea_reg,(Bit32u)imm);
+ 							} else {
+@@ -1036,14 +1153,16 @@ skip_extend_word:
+ 					// try to get a pointer to the next dword code position
+ 					if (decode_fetchd_imm(val)) {
+ 						// succeeded, use the pointer to avoid code invalidation
+-						if (!addseg) {
++						Bits sb=0;
++						if (!addseg || dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),sb)) {
  							if (!scaled_reg_used) {
  								MOV_REG_VAL_TO_HOST_REG(ea_reg,base_reg);
 -								gen_add(ea_reg,(void*)val);
@@ -743,9 +1036,11 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
 -								gen_add(ea_reg,(void*)val);
 +								gen_add_LE(ea_reg,(void*)val);
  							}
++							if (sb) gen_add_imm(ea_reg,(Bit32u)sb);
  						} else {
  							if (!scaled_reg_used) {
-@@ -1051,7 +1118,7 @@ skip_extend_word:
+ 								MOV_SEG_PHYS_TO_HOST_REG(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base));
+@@ -1051,7 +1170,7 @@ skip_extend_word:
  								DYN_LEA_SEG_PHYS_REG_VAL(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base),scaled_reg,scale,0);
  							}
  							ADD_REG_VAL_TO_HOST_REG(ea_reg,base_reg);
@@ -754,12 +1049,35 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  						}
  						return;
  					}
-@@ -1116,11 +1183,11 @@ skip_extend_word:
+@@ -1061,7 +1180,7 @@ skip_extend_word:
+ 					}
+ 				}
+ 
+-				if (!addseg) {
++				if (!addseg || dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),imm)) {
+ 					if (!scaled_reg_used) {
+ 						MOV_REG_VAL_TO_HOST_REG(ea_reg,base_reg);
+ 						gen_add_imm(ea_reg,(Bit32u)imm);
+@@ -1089,7 +1208,7 @@ skip_extend_word:
+ 				// no base, no scalereg
+ 
+ 				imm=(Bit32s)decode_fetchd();
+-				if (!addseg) {
++				if (!addseg || dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),imm)) {
+ 					gen_mov_dword_to_reg_imm(ea_reg,(Bit32u)imm);
+ 				} else {
+ 					MOV_SEG_PHYS_TO_HOST_REG(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base));
+@@ -1114,13 +1233,15 @@ skip_extend_word:
+ 			// try to get a pointer to the next dword code position
+ 			if (decode_fetchd_imm(val)) {
  				// succeeded, use the pointer to avoid code invalidation
- 				if (!addseg) {
+-				if (!addseg) {
++				Bits sb=0;
++				if (!addseg || dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),sb)) {
  					MOV_REG_VAL_TO_HOST_REG(ea_reg,base_reg);
 -					gen_add(ea_reg,(void*)val);
 +					gen_add_LE(ea_reg,(void*)val);
++					if (sb) gen_add_imm(ea_reg,(Bit32u)sb);
  				} else {
  					MOV_SEG_PHYS_TO_HOST_REG(ea_reg,(decode.seg_prefix_used ? decode.seg_prefix : seg_base));
  					ADD_REG_VAL_TO_HOST_REG(ea_reg,base_reg);
@@ -768,7 +1086,16 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  				}
  				return;
  			}
-@@ -1203,10 +1270,24 @@ static struct {
+@@ -1130,7 +1251,7 @@ skip_extend_word:
+ 			}
+ 		}
+ 
+-		if (!addseg) {
++		if (!addseg || dyn_seg_fold((decode.seg_prefix_used ? decode.seg_prefix : seg_base),imm)) {
+ 			MOV_REG_VAL_TO_HOST_REG(ea_reg,base_reg);
+ 			if (imm) gen_add_imm(ea_reg,(Bit32u)imm);
+ 		} else {
+@@ -1203,10 +1324,24 @@ static struct {
  	Bit8u* pos;
  	void* fct_ptr;
  	Bitu ftype;
@@ -793,7 +1120,7 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  }
  
  // replace all queued functions with their simpler variants
-@@ -1215,7 +1296,7 @@ static void InitFlagsOptimization(void) {
+@@ -1215,7 +1350,7 @@ static void InitFlagsOptimization(void) {
  static void InvalidateFlags(void) {
  #ifdef DRC_FLAGS_INVALIDATION
  	for (Bitu ct=0; ct<mf_functions_num; ct++) {
@@ -802,7 +1129,7 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  	}
  	mf_functions_num=0;
  #endif
-@@ -1225,14 +1306,17 @@ static void InvalidateFlags(void) {
+@@ -1225,14 +1360,17 @@ static void InvalidateFlags(void) {
  // because the current instruction destroys all condition flags and
  // the flags are not required before
  static void InvalidateFlags(void* current_simple_function,Bitu flags_type) {
@@ -821,7 +1148,7 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  #endif
  }
  
-@@ -1240,10 +1324,13 @@ static void InvalidateFlags(void* current_simple_function,Bitu flags_type) {
+@@ -1240,10 +1378,13 @@ static void InvalidateFlags(void* current_simple_function,Bitu flags_type) {
  // destroys all condition flags and the flags weren't needed in-between
  // this function can be replaced by a simpler one as well
  static void InvalidateFlagsPartially(void* current_simple_function,Bitu flags_type) {
@@ -835,7 +1162,7 @@ diff --git a/src/cpu/core_dynrec/decoder_basic.h b/src/cpu/core_dynrec/decoder_b
  	mf_functions_num++;
  #endif
  }
-@@ -1252,10 +1339,12 @@ static void InvalidateFlagsPartially(void* current_simple_function,Bitu flags_ty
+@@ -1252,10 +1393,12 @@ static void InvalidateFlagsPartially(void* current_simple_function,Bitu flags_ty
  // destroys all condition flags and the flags weren't needed in-between
  // this function can be replaced by a simpler one as well
  static void InvalidateFlagsPartially(void* current_simple_function,DRC_PTR_SIZE_IM cpos,Bitu flags_type) {
@@ -889,16 +1216,65 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  			MOV_REG_WORD16_FROM_HOST_REG(FC_OP1,reg);
  			return;
  		}
-@@ -331,7 +332,7 @@ static void dyn_mov_byte_direct_al() {
+@@ -312,39 +313,43 @@ static void dyn_sop_word(SingleOps op,Bit8u reg) {
+ }
+ 
+ 
++// the address of a direct memory operand, segment base plus imm
++static void dyn_seg_direct(HostReg reg,Bitu imm) {
++	Bit8u seg=decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS;
++	Bits ofs=(Bit32s)imm;
++	if (dyn_seg_fold(seg,ofs)) gen_mov_dword_to_reg_imm(reg,(Bit32u)ofs);
++	else {
++		MOV_SEG_PHYS_TO_HOST_REG(reg,seg);
++		gen_add_imm(reg,(Bit32u)imm);
++	}
++}
++
+ static void dyn_mov_byte_al_direct(Bitu imm) {
+-	MOV_SEG_PHYS_TO_HOST_REG(FC_ADDR,(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS));
+-	gen_add_imm(FC_ADDR,imm);
++	dyn_seg_direct(FC_ADDR,imm);
+ 	dyn_read_byte(FC_ADDR,FC_TMP_BA1);
+ 	MOV_REG_BYTE_FROM_HOST_REG_LOW(FC_TMP_BA1,DRC_REG_EAX,0);
+ }
+ 
+ static void dyn_mov_byte_ax_direct(Bitu imm) {
+-	MOV_SEG_PHYS_TO_HOST_REG(FC_ADDR,(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS));
+-	gen_add_imm(FC_ADDR,imm);
++	dyn_seg_direct(FC_ADDR,imm);
+ 	dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
+ 	MOV_REG_WORD_FROM_HOST_REG(FC_OP1,DRC_REG_EAX,decode.big_op);
+ }
+ 
+ static void dyn_mov_byte_direct_al() {
+-	MOV_SEG_PHYS_TO_HOST_REG(FC_ADDR,(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS));
  	if (decode.big_addr) {
  		Bitu val;
  		if (decode_fetchd_imm(val)) {
 -			gen_add(FC_ADDR,(void*)val);
+-		} else {
+-			gen_add_imm(FC_ADDR,(Bit32u)val);
+-		}
+-	} else {
+-		gen_add_imm(FC_ADDR,decode_fetchw());
+-	}
++			dyn_seg_direct(FC_ADDR,0);
 +			gen_add_LE(FC_ADDR,(void*)val);
- 		} else {
- 			gen_add_imm(FC_ADDR,(Bit32u)val);
- 		}
-@@ -399,13 +400,37 @@ static void dyn_lea(void) {
++		} else dyn_seg_direct(FC_ADDR,val);
++	} else dyn_seg_direct(FC_ADDR,decode_fetchw());
+ 	MOV_REG_BYTE_TO_HOST_REG_LOW(FC_TMP_BA1,DRC_REG_EAX,0);
+ 	dyn_write_byte(FC_ADDR,FC_TMP_BA1);
+ }
+ 
+ static void dyn_mov_byte_direct_ax(Bitu imm) {
+-	MOV_SEG_PHYS_TO_HOST_REG(FC_ADDR,(decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS));
+-	gen_add_imm(FC_ADDR,imm);
++	dyn_seg_direct(FC_ADDR,imm);
+ 	MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_EAX,decode.big_op);
+ 	dyn_write_word(FC_ADDR,FC_OP1,decode.big_op);
+ }
+@@ -399,46 +404,68 @@ static void dyn_lea(void) {
  }
  
  
@@ -938,7 +1314,11 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	}
  }
  
-@@ -416,29 +441,26 @@ static void dyn_pop_seg(Bit8u seg) {
+ static void dyn_pop_seg(Bit8u seg) {
++	decode.seg_loaded|=1<<seg;
+ 	gen_call_function_II((void *)&CPU_PopSeg,seg,decode.big_op);
+ 	dyn_check_exception(FC_RETOP);
+ }
  
  static void dyn_push_reg(Bit8u reg) {
  	MOV_REG_WORD_TO_HOST_REG(FC_OP1,reg,decode.big_op);
@@ -973,17 +1353,22 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	}
  }
  
-@@ -448,8 +470,7 @@ static void dyn_pop_ev(void) {
+@@ -448,9 +475,12 @@ static void dyn_pop_ev(void) {
  		// save original ESP
  		MOV_REG_WORD32_TO_HOST_REG(FC_OP2,DRC_REG_ESP);
  		gen_protect_reg(FC_OP2);
 -		if (decode.big_op) gen_call_function_raw((void*)&dynrec_pop_dword);
 -		else gen_call_function_raw((void*)&dynrec_pop_word);
 +		dyn_pop_call(decode.big_op);
++		// esp has changed already, a failing segment check could not restart the instruction
++		bool segconst=decode.segconst;
++		decode.segconst=false;
  		dyn_fill_ea(FC_ADDR);
++		decode.segconst=segconst;
  		gen_mov_regs(FC_OP2,FC_RETOP);
  		gen_mov_regs(FC_OP1,FC_ADDR);
-@@ -463,8 +484,7 @@ static void dyn_pop_ev(void) {
+ 		if (decode.big_op) gen_call_function_raw((void *)&mem_writed_checked_drc);
+@@ -463,8 +493,7 @@ static void dyn_pop_ev(void) {
  		dyn_check_exception(FC_RETOP);
  		gen_fill_branch(no_fault);
  	} else {
@@ -993,7 +1378,23 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  		MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.rm,decode.big_op);
  	}
  }
-@@ -852,8 +872,7 @@ static Bitu dyn_grp4_ev(void) {
+@@ -485,6 +514,7 @@ static void dyn_segprefix(Bit8u seg) {
+ 	} else {
+ 		MOV_REG_WORD16_TO_HOST_REG(FC_RETOP,decode.modrm.rm);
+ 	}
++	decode.seg_loaded|=1<<decode.modrm.reg;
+ 	gen_call_function_IR((void *)&CPU_SetSegGeneral,decode.modrm.reg,FC_RETOP);
+ 	dyn_check_exception(FC_RETOP);
+ }
+@@ -500,6 +530,7 @@ static void dyn_load_seg_off_ea(Bit8u seg) {
+ 		gen_add_imm(FC_ADDR,decode.big_op ? 4:2);
+ 		dyn_read_word(FC_ADDR,FC_RETOP,false);
+ 
++		decode.seg_loaded|=1<<seg;
+ 		gen_call_function_IR((void *)&CPU_SetSegGeneral,seg,FC_RETOP);
+ 		dyn_check_exception(FC_RETOP);
+ 
+@@ -852,8 +883,7 @@ static Bitu dyn_grp4_ev(void) {
  		gen_protect_addr_reg();
  		gen_mov_word_to_reg(FC_OP1,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
  		gen_add_imm(FC_OP1,(Bit32u)(decode.code-decode.code_start));
@@ -1003,7 +1404,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  
  		gen_restore_addr_reg();
  		gen_mov_word_from_reg(FC_ADDR,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
-@@ -876,8 +895,7 @@ static Bitu dyn_grp4_ev(void) {
+@@ -876,8 +906,7 @@ static Bitu dyn_grp4_ev(void) {
  			decode.big_op,FC_OP2,FC_ADDR,FC_RETOP);
  		return 1;
  	case 0x6:		// PUSH Ev
@@ -1013,7 +1414,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  		break;
  	default:
  //		IllegalOptionDynrec("dyn_grp4_ev");
-@@ -1098,7 +1116,7 @@ static void dyn_sahf(void) {
+@@ -1098,7 +1127,7 @@ static void dyn_sahf(void) {
  static void dyn_exit_link(Bits eip_change) {
  	gen_add_direct_word(&reg_eip,(decode.code-decode.code_start)+eip_change,decode.big_op);
  	dyn_reduce_cycles();
@@ -1022,7 +1423,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	dyn_closeblock();
  }
  
-@@ -1112,12 +1130,12 @@ static void dyn_branched_exit(BranchTypes btype,Bit32s eip_add) {
+@@ -1112,12 +1141,12 @@ static void dyn_branched_exit(BranchTypes btype,Bit32s eip_add) {
  
   	// Branch not taken
  	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
@@ -1037,7 +1438,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
   	dyn_closeblock();
  }
  
-@@ -1166,7 +1184,7 @@ static void dyn_loop(LoopTypes type) {
+@@ -1166,7 +1195,7 @@ static void dyn_loop(LoopTypes type) {
  		break;
  	}
  	gen_add_direct_word(&reg_eip,eip_base+eip_add,true);
@@ -1046,7 +1447,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	if (branch1) {
  		gen_fill_branch(branch1);
  		MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
-@@ -1176,7 +1194,7 @@ static void dyn_loop(LoopTypes type) {
+@@ -1176,7 +1205,7 @@ static void dyn_loop(LoopTypes type) {
  	// Branch taken
  	gen_fill_branch(branch2);
  	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
@@ -1055,7 +1456,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	dyn_closeblock();
  }
  
-@@ -1184,15 +1202,11 @@ static void dyn_loop(LoopTypes type) {
+@@ -1184,15 +1213,11 @@ static void dyn_loop(LoopTypes type) {
  static void dyn_ret_near(Bitu bytes) {
  	dyn_reduce_cycles();
  
@@ -1074,7 +1475,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	dyn_closeblock();
  }
  
-@@ -1201,14 +1215,13 @@ static void dyn_call_near_imm(void) {
+@@ -1201,14 +1226,13 @@ static void dyn_call_near_imm(void) {
  	if (decode.big_op) imm=(Bit32s)decode_fetchd();
  	else imm=(Bit16s)decode_fetchw();
  	dyn_set_eip_end(FC_OP1);
@@ -1091,7 +1492,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	dyn_closeblock();
  }
  
-@@ -1216,7 +1229,7 @@ static void dyn_ret_far(Bitu bytes) {
+@@ -1216,7 +1240,7 @@ static void dyn_ret_far(Bitu bytes) {
  	dyn_reduce_cycles();
  	dyn_set_eip_last_end(FC_RETOP);
  	gen_call_function_IIR((void*)&CPU_RET,decode.big_op,bytes,FC_RETOP);
@@ -1100,7 +1501,7 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	dyn_closeblock();
  }
  
-@@ -1263,7 +1276,12 @@ static void dyn_interrupt(Bit8u num) {
+@@ -1263,7 +1287,12 @@ static void dyn_interrupt(Bit8u num) {
  static void dyn_string(StringOps op) {
  	if (decode.rep) MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
  	else gen_mov_dword_to_reg_imm(FC_OP1,1);
@@ -1113,6 +1514,82 @@ diff --git a/src/cpu/core_dynrec/decoder_opcodes.h b/src/cpu/core_dynrec/decoder
  	Bit8u di_base_addr=decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS;
  	switch (op) {
  		case STR_MOVSB:
+@@ -1414,19 +1443,60 @@ static void dyn_leave(void) {
+ }
+ 
+ 
++// host pointer to the n bytes PUSHA/POPA access below (push) or from (pop) the
++// stack pointer if they are in one directly accessible page without wrapping
++static HostPt dynrec_stack_block(Bitu n,bool push,Bit32u & sp) {
++	Bit32u esp=(Bit32u)(reg_esp&cpu.stack.mask);
++	if (push) {
++		if (esp<n) return NULL;
++		sp=esp-(Bit32u)n;
++	} else {
++		if (esp>(Bit32u)cpu.stack.mask-(n-1)) return NULL;
++		sp=esp;
++	}
++	PhysPt lin=SegPhys(ss)+sp;
++	if ((lin&4095)>4096-n) return NULL;
++	HostPt tlb=push ? get_tlb_write(lin) : get_tlb_read(lin);
++	return tlb ? tlb+lin : NULL;
++}
++
+ static void dynrec_pusha_word(void) {
++	Bit32u sp;
++	HostPt p=dynrec_stack_block(16,true,sp);
++	if (p) {
++		host_writew(p+14,reg_ax);host_writew(p+12,reg_cx);host_writew(p+10,reg_dx);host_writew(p+8,reg_bx);
++		host_writew(p+6,reg_sp);host_writew(p+4,reg_bp);host_writew(p+2,reg_si);host_writew(p,reg_di);
++		reg_esp=(reg_esp&cpu.stack.notmask)|sp;
++		return;
++	}
+ 	Bit16u old_sp=reg_sp;
+ 	CPU_Push16(reg_ax);CPU_Push16(reg_cx);CPU_Push16(reg_dx);CPU_Push16(reg_bx);
+ 	CPU_Push16(old_sp);CPU_Push16(reg_bp);CPU_Push16(reg_si);CPU_Push16(reg_di);
+ }
+ 
+ static void dynrec_pusha_dword(void) {
++	Bit32u sp;
++	HostPt p=dynrec_stack_block(32,true,sp);
++	if (p) {
++		host_writed(p+28,reg_eax);host_writed(p+24,reg_ecx);host_writed(p+20,reg_edx);host_writed(p+16,reg_ebx);
++		host_writed(p+12,reg_esp);host_writed(p+8,reg_ebp);host_writed(p+4,reg_esi);host_writed(p,reg_edi);
++		reg_esp=(reg_esp&cpu.stack.notmask)|sp;
++		return;
++	}
+ 	Bitu tmpesp = reg_esp;
+ 	CPU_Push32(reg_eax);CPU_Push32(reg_ecx);CPU_Push32(reg_edx);CPU_Push32(reg_ebx);
+ 	CPU_Push32(tmpesp);CPU_Push32(reg_ebp);CPU_Push32(reg_esi);CPU_Push32(reg_edi);
+ }
+ 
+ static void dynrec_popa_word(void) {
++	Bit32u sp;
++	HostPt p=dynrec_stack_block(16,false,sp);
++	if (p) {
++		reg_di=host_readw(p);reg_si=host_readw(p+2);reg_bp=host_readw(p+4);
++		reg_bx=host_readw(p+8);reg_dx=host_readw(p+10);reg_cx=host_readw(p+12);reg_ax=host_readw(p+14);
++		reg_esp=(reg_esp&cpu.stack.notmask)|((sp+16)&cpu.stack.mask);
++		return;
++	}
+ 	reg_di=(Bit16u)CPU_Pop16();reg_si=(Bit16u)CPU_Pop16();
+ 	reg_bp=(Bit16u)CPU_Pop16();CPU_Pop16();		//Don't save SP
+ 	reg_bx=(Bit16u)CPU_Pop16();reg_dx=(Bit16u)CPU_Pop16();
+@@ -1434,6 +1504,14 @@ static void dynrec_popa_word(void) {
+ }
+ 
+ static void dynrec_popa_dword(void) {
++	Bit32u sp;
++	HostPt p=dynrec_stack_block(32,false,sp);
++	if (p) {
++		reg_edi=host_readd(p);reg_esi=host_readd(p+4);reg_ebp=host_readd(p+8);
++		reg_ebx=host_readd(p+16);reg_edx=host_readd(p+20);reg_ecx=host_readd(p+24);reg_eax=host_readd(p+28);
++		reg_esp=(reg_esp&cpu.stack.notmask)|((sp+32)&cpu.stack.mask);
++		return;
++	}
+ 	reg_edi=CPU_Pop32();reg_esi=CPU_Pop32();reg_ebp=CPU_Pop32();CPU_Pop32();	//Don't save ESP
+ 	reg_ebx=CPU_Pop32();reg_edx=CPU_Pop32();reg_ecx=CPU_Pop32();reg_eax=CPU_Pop32();
+ }
 diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
 --- a/src/cpu/core_dynrec/dyn_fpu.h
 +++ b/src/cpu/core_dynrec/dyn_fpu.h
@@ -1123,7 +1600,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
   *
   *  This program is free software; you can redistribute it and/or modify
   *  it under the terms of the GNU General Public License as published by
-@@ -68,33 +69,106 @@ static INLINE void dyn_fpu_top_swapped() {
+@@ -68,33 +69,173 @@ static INLINE void dyn_fpu_top_swapped() {
  	gen_mov_word_to_reg(FC_OP2,(void*)(&TOP),true);
  }
  
@@ -1174,6 +1651,22 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
 +#endif
 +
 +#if defined(DRC_USE_INLINE_FPU)
++// memory operand of the arithmetic forms into fpu.regs[8]
++static void dyn_fpu_load_ea(bool f64) {
++	dyn_read_word(FC_ADDR,FC_OP2,true);
++	if (f64) {
++		gen_protect_reg(FC_OP2);
++		gen_add_imm(FC_ADDR,4);
++		dyn_read_word(FC_ADDR,FC_OP3,true);
++		gen_restore_reg(FC_OP2);
++	}
++	gen_mov_dword_to_reg_imm(FC_OP1,8);
++	gen_fpu_load(FC_OP1,FC_OP2,FC_OP3,f64);
++}
++#endif
++
++
++#if defined(DRC_USE_INLINE_FPU)
 +#define DYN_FPU_POP() dyn_fpu_pop()
 +#define DYN_FPU_PREP_PUSH() dyn_fpu_prep_push()
 +#define DYN_FPU_FST() gen_fpu_copy(FC_OP2,FC_OP1)
@@ -1183,6 +1676,57 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
 +#define DYN_FPU_PREP_PUSH() gen_call_function_raw((void*)&FPU_PREP_PUSH)
 +#define DYN_FPU_FST() gen_call_function_RR((void*)&FPU_FST,FC_OP1,FC_OP2)
 +#define DYN_FPU_FXCH() gen_call_function_RR((void*)&FPU_FXCH,FC_OP1,FC_OP2)
++#endif
++
++#if defined(DRC_USE_INLINE_MEMORY)
++// integer conversions of FILD/FIST, the memory is accessed by the generated code
++static void dyn_fpu_fild32(Bitu store_to,Bit32u val) {
++	fpu.regs[store_to].d=static_cast<Real64>((Bit32s)val);
++}
++
++static void dyn_fpu_fild16(Bitu store_to,Bit32u val) {
++	fpu.regs[store_to].d=static_cast<Real64>((Bit16s)val);
++}
++
++static Bit32u dyn_fpu_fist32(void) {
++	return (Bit32u)static_cast<Bit32s>(FROUND(fpu.regs[TOP].d));
++}
++
++static Bit32u dyn_fpu_fist16(void) {
++	return (Bit16u)static_cast<Bit16s>(FROUND(fpu.regs[TOP].d));
++}
++
++// integer memory operand of the arithmetic forms into fpu.regs[8]
++static void dyn_fpu_load_int_ea(bool dword) {
++	dyn_read_word(FC_ADDR,FC_OP2,dword);
++	gen_mov_dword_to_reg_imm(FC_OP1,8);
++	gen_call_function_RR(dword ? (void*)&dyn_fpu_fild32 : (void*)&dyn_fpu_fild16,FC_OP1,FC_OP2);
++}
++
++// FILD m32/m16, the memory is read before the stack is changed
++static void dyn_fpu_fild(bool dword) {
++	dyn_fill_ea(FC_ADDR);
++	dyn_read_word(FC_ADDR,FC_OP2,dword);
++#if !defined(DRC_USE_INLINE_FPU)
++	gen_protect_reg(FC_OP2);
++#endif
++	DYN_FPU_PREP_PUSH();
++#if !defined(DRC_USE_INLINE_FPU)
++	gen_restore_reg(FC_OP2);
++#endif
++	gen_mov_word_to_reg(FC_OP1,(void*)(&TOP),true);
++	gen_call_function_RR(dword ? (void*)&dyn_fpu_fild32 : (void*)&dyn_fpu_fild16,FC_OP1,FC_OP2);
++}
++
++// FIST m32/m16 of ST(0)
++static void dyn_fpu_fist(bool dword) {
++	dyn_fill_ea(FC_ADDR);
++	gen_protect_addr_reg();
++	gen_call_function_raw(dword ? (void*)&dyn_fpu_fist32 : (void*)&dyn_fpu_fist16);
++	gen_restore_addr_reg();
++	gen_mov_regs(FC_OP2,FC_RETOP);
++	dyn_write_word(FC_ADDR,FC_OP2,dword);
++}
 +#endif
 +
 +// fpu.regs[st] = fpu.regs[st] op fpu.regs[other] with st in FC_OP1 and other in
@@ -1237,7 +1781,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  		break;
  	default:
  		break;
-@@ -107,29 +181,29 @@ static void dyn_fpu_esc0(){
+@@ -107,36 +248,40 @@ static void dyn_fpu_esc0(){
  		dyn_fpu_top();
  		switch (decode.modrm.reg){
  		case 0x00:		//FADD ST,STi
@@ -1274,7 +1818,19 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		default:
  			break;
-@@ -152,22 +226,22 @@ static void dyn_fpu_esc1(){
+ 		}
+ 	} else { 
+ 		dyn_fill_ea(FC_ADDR);
+-		gen_call_function_R((void*)&FPU_FLD_F32_EA,FC_ADDR); 
++#if defined(DRC_USE_INLINE_FPU)
++		dyn_fpu_load_ea(false);
++#else
++		gen_call_function_R((void*)&FPU_FLD_F32_EA,FC_ADDR);
++#endif
+ 		gen_mov_word_to_reg(FC_OP1,(void*)(&TOP),true);
+ 		dyn_eatree();
+ 	}
+@@ -152,22 +297,22 @@ static void dyn_fpu_esc1(){
  			gen_add_imm(FC_OP1,decode.modrm.rm);
  			gen_and_imm(FC_OP1,7);
  			gen_protect_reg(FC_OP1);
@@ -1302,7 +1858,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;   
  		case 0x04:
  			switch(decode.modrm.rm){
-@@ -290,22 +364,34 @@ static void dyn_fpu_esc1(){
+@@ -290,22 +435,34 @@ static void dyn_fpu_esc1(){
  	} else {
  		switch(decode.modrm.reg){
  		case 0x00: /* FLD float*/
@@ -1339,7 +1895,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		case 0x04: /* FLDENV */
  			dyn_fill_ea(FC_ADDR);
-@@ -342,8 +428,8 @@ static void dyn_fpu_esc2(){
+@@ -342,8 +499,8 @@ static void dyn_fpu_esc2(){
  				gen_and_imm(FC_OP2,7);
  				gen_mov_word_to_reg(FC_OP1,(void*)(&TOP),true);
  				gen_call_function_RR((void *)&FPU_FUCOM,FC_OP1,FC_OP2);
@@ -1350,20 +1906,55 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  				break;
  			default:
  				LOG(LOG_FPU,LOG_WARN)("ESC 2:Unhandled group %d subfunction %d",decode.modrm.reg,decode.modrm.rm); 
-@@ -393,7 +479,7 @@ static void dyn_fpu_esc3(){
+@@ -356,7 +513,11 @@ static void dyn_fpu_esc2(){
+ 		}
+ 	} else {
+ 		dyn_fill_ea(FC_ADDR);
+-		gen_call_function_R((void*)&FPU_FLD_I32_EA,FC_ADDR); 
++#if defined(DRC_USE_INLINE_MEMORY)
++		dyn_fpu_load_int_ea(true);
++#else
++		gen_call_function_R((void*)&FPU_FLD_I32_EA,FC_ADDR);
++#endif
+ 		gen_mov_word_to_reg(FC_OP1,(void*)(&TOP),true);
+ 		dyn_eatree();
+ 	}
+@@ -393,32 +554,44 @@ static void dyn_fpu_esc3(){
  	} else {
  		switch(decode.modrm.reg){
  		case 0x00:	/* FILD */
 -			gen_call_function_raw((void*)&FPU_PREP_PUSH);
+-			dyn_fill_ea(FC_OP1); 
++#if defined(DRC_USE_INLINE_MEMORY)
++			dyn_fpu_fild(true);
++#else
 +			DYN_FPU_PREP_PUSH();
- 			dyn_fill_ea(FC_OP1); 
++			dyn_fill_ea(FC_OP1);
  			gen_mov_word_to_reg(FC_OP2,(void*)(&TOP),true);
  			gen_call_function_RR((void*)&FPU_FLD_I32,FC_OP1,FC_OP2);
-@@ -408,17 +494,17 @@ static void dyn_fpu_esc3(){
++#endif
+ 			break;
+ 		case 0x01:	/* FISTTP */
+ 			LOG(LOG_FPU,LOG_WARN)("ESC 3 EA:Unhandled group %d subfunction %d",decode.modrm.reg,decode.modrm.rm);
+ 			break;
+ 		case 0x02:	/* FIST */
+-			dyn_fill_ea(FC_ADDR); 
++#if defined(DRC_USE_INLINE_MEMORY)
++			dyn_fpu_fist(true);
++#else
++			dyn_fill_ea(FC_ADDR);
+ 			gen_call_function_R((void*)&FPU_FST_I32,FC_ADDR);
++#endif
+ 			break;
  		case 0x03:	/* FISTP */
- 			dyn_fill_ea(FC_ADDR); 
+-			dyn_fill_ea(FC_ADDR); 
++#if defined(DRC_USE_INLINE_MEMORY)
++			dyn_fpu_fist(true);
++#else
++			dyn_fill_ea(FC_ADDR);
  			gen_call_function_R((void*)&FPU_FST_I32,FC_ADDR);
 -			gen_call_function_raw((void*)&FPU_FPOP);
++#endif
 +			DYN_FPU_POP();
  			break;
  		case 0x05:	/* FLD 80 Bits Real */
@@ -1380,7 +1971,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		default:
  			LOG(LOG_FPU,LOG_WARN)("ESC 3 EA:Unhandled group %d subfunction %d",decode.modrm.reg,decode.modrm.rm);
-@@ -432,11 +518,11 @@ static void dyn_fpu_esc4(){
+@@ -432,11 +605,11 @@ static void dyn_fpu_esc4(){
  		switch(decode.modrm.reg){
  		case 0x00:	/* FADD STi,ST*/
  			dyn_fpu_top_swapped();
@@ -1394,7 +1985,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		case 0x02:  /* FCOM*/
  			dyn_fpu_top();
-@@ -445,23 +531,23 @@ static void dyn_fpu_esc4(){
+@@ -445,30 +618,34 @@ static void dyn_fpu_esc4(){
  		case 0x03:  /* FCOMP*/
  			dyn_fpu_top();
  			gen_call_function_RR((void*)&FPU_FCOM,FC_OP1,FC_OP2);
@@ -1423,7 +2014,19 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		default:
  			break;
-@@ -483,21 +569,21 @@ static void dyn_fpu_esc5(){
+ 		}
+ 	} else { 
+ 		dyn_fill_ea(FC_ADDR);
+-		gen_call_function_R((void*)&FPU_FLD_F64_EA,FC_ADDR); 
++#if defined(DRC_USE_INLINE_FPU)
++		dyn_fpu_load_ea(true);
++#else
++		gen_call_function_R((void*)&FPU_FLD_F64_EA,FC_ADDR);
++#endif
+ 		gen_mov_word_to_reg(FC_OP1,(void*)(&TOP),true);
+ 		dyn_eatree();
+ 	}
+@@ -483,21 +660,21 @@ static void dyn_fpu_esc5(){
  			gen_call_function_R((void*)&FPU_FFREE,FC_OP2);
  			break;
  		case 0x01: /* FXCH STi*/
@@ -1450,7 +2053,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		default:
  			LOG(LOG_FPU,LOG_WARN)("ESC 5:Unhandled group %d subfunction %d",decode.modrm.reg,decode.modrm.rm);
-@@ -506,22 +592,34 @@ static void dyn_fpu_esc5(){
+@@ -506,22 +683,34 @@ static void dyn_fpu_esc5(){
  	} else {
  		switch(decode.modrm.reg){
  		case 0x00:  /* FLD double real*/
@@ -1488,7 +2091,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		case 0x04:	/* FRSTOR */
  			dyn_fill_ea(FC_ADDR); 
-@@ -550,11 +648,11 @@ static void dyn_fpu_esc6(){
+@@ -550,11 +739,11 @@ static void dyn_fpu_esc6(){
  		switch(decode.modrm.reg){
  		case 0x00:	/*FADDP STi,ST*/
  			dyn_fpu_top_swapped();
@@ -1502,7 +2105,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		case 0x02:  /* FCOMP5*/
  			dyn_fpu_top();
-@@ -570,28 +668,28 @@ static void dyn_fpu_esc6(){
+@@ -570,31 +759,35 @@ static void dyn_fpu_esc6(){
  			gen_and_imm(FC_OP2,7);
  			gen_mov_word_to_reg(FC_OP1,(void*)(&TOP),true);
  			gen_call_function_RR((void*)&FPU_FCOM,FC_OP1,FC_OP2);
@@ -1536,8 +2139,16 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
 +		DYN_FPU_POP();		
  	} else {
  		dyn_fill_ea(FC_ADDR);
- 		gen_call_function_R((void*)&FPU_FLD_I16_EA,FC_ADDR); 
-@@ -607,17 +705,17 @@ static void dyn_fpu_esc7(){
+-		gen_call_function_R((void*)&FPU_FLD_I16_EA,FC_ADDR); 
++#if defined(DRC_USE_INLINE_MEMORY)
++		dyn_fpu_load_int_ea(false);
++#else
++		gen_call_function_R((void*)&FPU_FLD_I16_EA,FC_ADDR);
++#endif
+ 		gen_mov_word_to_reg(FC_OP1,(void*)(&TOP),true);
+ 		dyn_eatree();
+ 	}
+@@ -607,17 +800,17 @@ static void dyn_fpu_esc7(){
  		case 0x00: /* FFREEP STi */
  			dyn_fpu_top();
  			gen_call_function_R((void*)&FPU_FFREE,FC_OP2);
@@ -1559,20 +2170,42 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			break;
  		case 0x04:
  			switch(decode.modrm.rm){
-@@ -639,7 +737,7 @@ static void dyn_fpu_esc7(){
+@@ -639,31 +832,43 @@ static void dyn_fpu_esc7(){
  	} else {
  		switch(decode.modrm.reg){
  		case 0x00:  /* FILD Bit16s */
 -			gen_call_function_raw((void*)&FPU_PREP_PUSH);
+-			dyn_fill_ea(FC_OP1); 
++#if defined(DRC_USE_INLINE_MEMORY)
++			dyn_fpu_fild(false);
++#else
 +			DYN_FPU_PREP_PUSH();
- 			dyn_fill_ea(FC_OP1); 
++			dyn_fill_ea(FC_OP1);
  			gen_mov_word_to_reg(FC_OP2,(void*)(&TOP),true);
  			gen_call_function_RR((void*)&FPU_FLD_I16,FC_OP1,FC_OP2);
-@@ -654,16 +752,16 @@ static void dyn_fpu_esc7(){
++#endif
+ 			break;
+ 		case 0x01:
+ 			LOG(LOG_FPU,LOG_WARN)("ESC 7 EA:Unhandled group %d subfunction %d",decode.modrm.reg,decode.modrm.rm);
+ 			break;
+ 		case 0x02:   /* FIST Bit16s */
+-			dyn_fill_ea(FC_ADDR); 
++#if defined(DRC_USE_INLINE_MEMORY)
++			dyn_fpu_fist(false);
++#else
++			dyn_fill_ea(FC_ADDR);
+ 			gen_call_function_R((void*)&FPU_FST_I16,FC_ADDR);
++#endif
+ 			break;
  		case 0x03:	/* FISTP Bit16s */
- 			dyn_fill_ea(FC_ADDR); 
+-			dyn_fill_ea(FC_ADDR); 
++#if defined(DRC_USE_INLINE_MEMORY)
++			dyn_fpu_fist(false);
++#else
++			dyn_fill_ea(FC_ADDR);
  			gen_call_function_R((void*)&FPU_FST_I16,FC_ADDR);
 -			gen_call_function_raw((void*)&FPU_FPOP);
++#endif
 +			DYN_FPU_POP();
  			break;
  		case 0x04:   /* FBLD packed BCD */
@@ -1588,7 +2221,7 @@ diff --git a/src/cpu/core_dynrec/dyn_fpu.h b/src/cpu/core_dynrec/dyn_fpu.h
  			dyn_fill_ea(FC_OP1);
  			gen_mov_word_to_reg(FC_OP2,(void*)(&TOP),true);
  			gen_call_function_RR((void*)&FPU_FLD_I64,FC_OP1,FC_OP2);
-@@ -671,12 +769,12 @@ static void dyn_fpu_esc7(){
+@@ -671,12 +876,12 @@ static void dyn_fpu_esc7(){
  		case 0x06:	/* FBSTP packed BCD */
  			dyn_fill_ea(FC_ADDR); 
  			gen_call_function_R((void*)&FPU_FBST,FC_ADDR);
@@ -1745,7 +2378,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  static void DRC_CALL_CONV dynrec_cmp_dword(Bit32u op1,Bit32u op2) DRC_FC;
  static void DRC_CALL_CONV dynrec_cmp_dword(Bit32u op1,Bit32u op2) {
  	lf_var1d=op1;
-@@ -392,45 +483,263 @@ static void DRC_CALL_CONV dynrec_test_dword_simple(Bit32u op1,Bit32u op2) {
+@@ -392,45 +483,286 @@ static void DRC_CALL_CONV dynrec_test_dword_simple(Bit32u op1,Bit32u op2) {
  }
  
  
@@ -1863,8 +2496,8 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
 +	}
 +}
 +
-+// store the flags type, done after the call stanza as it is harmless if the
-+// stanza is replaced by the simple function: all flags are set again later
++// store the flags type, harmless to drop with the stanza when it is replaced by
++// the simple function: all flags are set again later
 +static void dyn_store_lflags_type(Bitu type) {
 +	gen_mov_dword_to_reg_imm(TEMP_REG_DRC,(Bit32u)type);
 +	gen_mov_word_from_reg(TEMP_REG_DRC,DRC_LOW32(lflags.type),true);
@@ -1880,40 +2513,53 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
 +
 +// flag-setting dual operation inline in place of the call to the full function,
 +// within the call stanza that is replaced when the flags are not needed
++// the flags type is stored inside the stanza if it fits, then it is dropped
++// with the stanza when the flags are not needed
 +static bool dyn_dop_flags_inline(DrcAluOp op,Bitu size,Bitu type,bool result) {
 +	Bit8u * start=cache.pos;
-+	dyn_store_lflag(FC_OP1,lflags.var1,size);
-+	dyn_store_lflag(FC_OP2,lflags.var2,size);
-+	gen_alu_op(op,FC_RETOP,FC_OP1,FC_OP2);
-+	dyn_store_lflag(FC_RETOP,lflags.res,size);
-+	if (!gen_close_call_stanza(start)) {
++	for (int inside=1;inside>=0;inside--) {
++		dyn_store_lflag(FC_OP1,lflags.var1,size);
++		dyn_store_lflag(FC_OP2,lflags.var2,size);
++		gen_alu_op(op,FC_RETOP,FC_OP1,FC_OP2);
++		dyn_store_lflag(FC_RETOP,lflags.res,size);
++		if (inside) dyn_store_lflags_type(type);
++		if (gen_close_call_stanza(start)) {
++			if (result) dyn_extend_result(size);
++			if (!inside) dyn_store_lflags_type(type);
++			drc_next_call_patchable=false;
++			return true;
++		}
 +		cache.pos=start;
-+		return false;
 +	}
-+	if (result) dyn_extend_result(size);
-+	dyn_store_lflags_type(type);
-+	drc_next_call_patchable=false;
-+	return true;
++	return false;
 +}
 +
 +// flag-setting shift inline, a zero count keeps the operand and all flags
 +static bool dyn_shift_flags_inline(DrcShiftOp op,Bitu size,Bitu type) {
 +	Bit8u * start=cache.pos;
-+	// a zero count branches over everything with the operand as result
-+	DRC_PTR_SIZE_IM skip=gen_branch_zero_keep(FC_OP2,FC_RETOP,FC_OP1);
-+	dyn_store_lflag(FC_OP1,lflags.var1,size);
-+	gen_mov_byte_from_reg_low(FC_OP2,&lflags.var2.byte[BL_INDEX]);
-+	gen_shift_op(op,FC_RETOP,FC_OP1,FC_OP2,size);
-+	if (!gen_close_call_stanza(start)) {
++	for (int inside=1;inside>=0;inside--) {
++		// a zero count branches over everything with the operand as result
++		DRC_PTR_SIZE_IM skip=gen_branch_zero_keep(FC_OP2,FC_RETOP,FC_OP1);
++		dyn_store_lflag(FC_OP1,lflags.var1,size);
++		gen_mov_byte_from_reg_low(FC_OP2,&lflags.var2.byte[BL_INDEX]);
++		gen_shift_op(op,FC_RETOP,FC_OP1,FC_OP2,size);
++		if (inside) {
++			dyn_store_lflag(FC_RETOP,lflags.res,size);
++			dyn_store_lflags_type(type);
++		}
++		if (gen_close_call_stanza(start)) {
++			dyn_extend_result(size);
++			if (!inside) {
++				dyn_store_lflag(FC_RETOP,lflags.res,size);
++				dyn_store_lflags_type(type);
++			}
++			gen_fill_branch(skip);
++			drc_next_call_patchable=false;
++			return true;
++		}
 +		cache.pos=start;
-+		return false;
 +	}
-+	dyn_extend_result(size);
-+	dyn_store_lflag(FC_RETOP,lflags.res,size);
-+	dyn_store_lflags_type(type);
-+	gen_fill_branch(skip);
-+	drc_next_call_patchable=false;
-+	return true;
++	return false;
 +}
 +#endif
 +
@@ -1939,18 +2585,28 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
 +		gen_mov_dword_to_reg_imm(FC_OP2,inc ? 1 : 0xffffffff);
 +		InvalidateFlagsPartially(simple,type);
 +		Bit8u * start=cache.pos;
-+		// reg_flags = (reg_flags | CF) ^ !carry
-+		gen_mov_word_to_reg(TEMP_REG_DRC,DRC_LOW32(reg_flags),true);
-+		gen_alu_op(DRC_ALU_OR,TEMP_REG_DRC,TEMP_REG_DRC,one);
-+		gen_alu_op(DRC_ALU_XOR,TEMP_REG_DRC,TEMP_REG_DRC,FC_OP3);
-+		gen_mov_word_from_reg(TEMP_REG_DRC,DRC_LOW32(reg_flags),true);
-+		dyn_store_lflag(FC_OP1,lflags.var1,size);
-+		gen_alu_op(DRC_ALU_ADD,FC_RETOP,FC_OP1,FC_OP2);
-+		if (gen_close_call_stanza(start)) {
++		for (int inside=1;inside>=0;inside--) {
++			// reg_flags = (reg_flags | CF) ^ !carry
++			gen_mov_word_to_reg(TEMP_REG_DRC,DRC_LOW32(reg_flags),true);
++			gen_alu_op(DRC_ALU_OR,TEMP_REG_DRC,TEMP_REG_DRC,one);
++			gen_alu_op(DRC_ALU_XOR,TEMP_REG_DRC,TEMP_REG_DRC,FC_OP3);
++			gen_mov_word_from_reg(TEMP_REG_DRC,DRC_LOW32(reg_flags),true);
++			dyn_store_lflag(FC_OP1,lflags.var1,size);
++			gen_alu_op(DRC_ALU_ADD,FC_RETOP,FC_OP1,FC_OP2);
++			if (inside) {
++				dyn_store_lflag(FC_RETOP,lflags.res,size);
++				dyn_store_lflags_type(type);
++			}
++			if (!gen_close_call_stanza(start)) {
++				cache.pos=start;
++				continue;
++			}
 +			mf_functions[mf_functions_num-1].pre=pre;
 +			dyn_extend_result(size);
-+			dyn_store_lflag(FC_RETOP,lflags.res,size);
-+			dyn_store_lflags_type(type);
++			if (!inside) {
++				dyn_store_lflag(FC_RETOP,lflags.res,size);
++				dyn_store_lflags_type(type);
++			}
 +			drc_next_call_patchable=false;
 +			DRC_PTR_SIZE_IM done=gen_create_jump();
 +			gen_fill_branch(slow);
@@ -2029,7 +2685,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  			break;
  		default: IllegalOptionDynrec("dyn_dop_byte_gencall");
  	}
-@@ -440,84 +749,62 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
+@@ -440,84 +772,62 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
  	if (dword) {
  		switch (op) {
  			case DOP_ADD:
@@ -2132,7 +2788,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  				break;
  			default: IllegalOptionDynrec("dyn_dop_word_gencall");
  		}
-@@ -667,12 +954,10 @@ static Bit32u DRC_CALL_CONV dynrec_neg_dword_simple(Bit32u op) {
+@@ -667,12 +977,10 @@ static Bit32u DRC_CALL_CONV dynrec_neg_dword_simple(Bit32u op) {
  static void dyn_sop_byte_gencall(SingleOps op) {
  	switch (op) {
  		case SOP_INC:
@@ -2147,7 +2803,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  			break;
  		case SOP_NOT:
  			gen_call_function_raw((void*)&dynrec_not_byte);
-@@ -689,12 +974,10 @@ static void dyn_sop_word_gencall(SingleOps op,bool dword) {
+@@ -689,12 +997,10 @@ static void dyn_sop_word_gencall(SingleOps op,bool dword) {
  	if (dword) {
  		switch (op) {
  			case SOP_INC:
@@ -2162,7 +2818,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  				break;
  			case SOP_NOT:
  				gen_call_function_raw((void*)&dynrec_not_dword);
-@@ -708,12 +991,10 @@ static void dyn_sop_word_gencall(SingleOps op,bool dword) {
+@@ -708,12 +1014,10 @@ static void dyn_sop_word_gencall(SingleOps op,bool dword) {
  	} else {
  		switch (op) {
  			case SOP_INC:
@@ -2177,7 +2833,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  				break;
  			case SOP_NOT:
  				gen_call_function_raw((void*)&dynrec_not_word);
-@@ -791,6 +1072,36 @@ static Bit8u DRC_CALL_CONV dynrec_rcl_byte(Bit8u op1,Bit8u op2) {
+@@ -791,6 +1095,36 @@ static Bit8u DRC_CALL_CONV dynrec_rcl_byte(Bit8u op1,Bit8u op2) {
  	} else return op1;
  }
  
@@ -2214,7 +2870,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  static Bit8u DRC_CALL_CONV dynrec_rcr_byte(Bit8u op1,Bit8u op2) DRC_FC;
  static Bit8u DRC_CALL_CONV dynrec_rcr_byte(Bit8u op1,Bit8u op2) {
  	if (op2%9) {
-@@ -804,6 +1115,36 @@ static Bit8u DRC_CALL_CONV dynrec_rcr_byte(Bit8u op1,Bit8u op2) {
+@@ -804,6 +1138,36 @@ static Bit8u DRC_CALL_CONV dynrec_rcr_byte(Bit8u op1,Bit8u op2) {
  	} else return op1;
  }
  
@@ -2251,7 +2907,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  static Bit8u DRC_CALL_CONV dynrec_shl_byte(Bit8u op1,Bit8u op2) DRC_FC;
  static Bit8u DRC_CALL_CONV dynrec_shl_byte(Bit8u op1,Bit8u op2) {
  	if (!op2) return op1;
-@@ -922,6 +1263,36 @@ static Bit16u DRC_CALL_CONV dynrec_rcl_word(Bit16u op1,Bit8u op2) {
+@@ -922,6 +1286,36 @@ static Bit16u DRC_CALL_CONV dynrec_rcl_word(Bit16u op1,Bit8u op2) {
  	} else return op1;
  }
  
@@ -2288,7 +2944,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  static Bit16u DRC_CALL_CONV dynrec_rcr_word(Bit16u op1,Bit8u op2) DRC_FC;
  static Bit16u DRC_CALL_CONV dynrec_rcr_word(Bit16u op1,Bit8u op2) {
  	if (op2%17) {
-@@ -935,6 +1306,36 @@ static Bit16u DRC_CALL_CONV dynrec_rcr_word(Bit16u op1,Bit8u op2) {
+@@ -935,6 +1329,36 @@ static Bit16u DRC_CALL_CONV dynrec_rcr_word(Bit16u op1,Bit8u op2) {
  	} else return op1;
  }
  
@@ -2325,7 +2981,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  static Bit16u DRC_CALL_CONV dynrec_shl_word(Bit16u op1,Bit8u op2) DRC_FC;
  static Bit16u DRC_CALL_CONV dynrec_shl_word(Bit16u op1,Bit8u op2) {
  	if (!op2) return op1;
-@@ -1042,6 +1443,39 @@ static Bit32u DRC_CALL_CONV dynrec_rcl_dword(Bit32u op1,Bit8u op2) {
+@@ -1042,6 +1466,39 @@ static Bit32u DRC_CALL_CONV dynrec_rcl_dword(Bit32u op1,Bit8u op2) {
  	return lf_resd;
  }
  
@@ -2365,7 +3021,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  static Bit32u DRC_CALL_CONV dynrec_rcr_dword(Bit32u op1,Bit8u op2) DRC_FC;
  static Bit32u DRC_CALL_CONV dynrec_rcr_dword(Bit32u op1,Bit8u op2) {
  	if (op2) {
-@@ -1059,6 +1493,40 @@ static Bit32u DRC_CALL_CONV dynrec_rcr_dword(Bit32u op1,Bit8u op2) {
+@@ -1059,6 +1516,40 @@ static Bit32u DRC_CALL_CONV dynrec_rcr_dword(Bit32u op1,Bit8u op2) {
  	} else return op1;
  }
  
@@ -2406,7 +3062,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  static Bit32u DRC_CALL_CONV dynrec_shl_dword(Bit32u op1,Bit8u op2) DRC_FC;
  static Bit32u DRC_CALL_CONV dynrec_shl_dword(Bit32u op1,Bit8u op2) {
  	if (!op2) return op1;
-@@ -1123,21 +1591,17 @@ static void dyn_shift_byte_gencall(ShiftOps op) {
+@@ -1123,21 +1614,17 @@ static void dyn_shift_byte_gencall(ShiftOps op) {
  			gen_call_function_raw((void*)&dynrec_ror_byte);
  			break;
  		case SHIFT_RCL:
@@ -2432,7 +3088,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  			break;
  		case SHIFT_SAR:
  			InvalidateFlagsPartially((void*)&dynrec_sar_byte_simple,t_SARb);
-@@ -1159,25 +1623,20 @@ static void dyn_shift_word_gencall(ShiftOps op,bool dword) {
+@@ -1159,25 +1646,20 @@ static void dyn_shift_word_gencall(ShiftOps op,bool dword) {
  				gen_call_function_raw((void*)&dynrec_ror_dword);
  				break;
  			case SHIFT_RCL:
@@ -2463,7 +3119,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  				break;
  			default: IllegalOptionDynrec("dyn_shift_dword_gencall");
  		}
-@@ -1192,21 +1651,17 @@ static void dyn_shift_word_gencall(ShiftOps op,bool dword) {
+@@ -1192,21 +1674,17 @@ static void dyn_shift_word_gencall(ShiftOps op,bool dword) {
  				gen_call_function_raw((void*)&dynrec_ror_word);
  				break;
  			case SHIFT_RCL:
@@ -2489,13 +3145,30 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  				break;
  			case SHIFT_SAR:
  				InvalidateFlagsPartially((void*)&dynrec_sar_word_simple,t_SARw);
-@@ -1354,26 +1809,97 @@ static Bit32u DRC_CALL_CONV dynrec_get_nzf_and_sf_eq_of(void)	DRC_FC;
+@@ -1354,26 +1832,97 @@ static Bit32u DRC_CALL_CONV dynrec_get_nzf_and_sf_eq_of(void)	DRC_FC;
  static Bit32u DRC_CALL_CONV dynrec_get_nzf_and_sf_eq_of(void)	{ return TFLG_NLE; }
  
  
 -static void dyn_branchflag_to_reg(BranchTypes btype) {
 +static void* dyn_branchflag_function(BranchTypes btype) {
-+	switch (btype) {
+ 	switch (btype) {
+-		case BR_O:gen_call_function_raw((void*)&dynrec_get_of);break;
+-		case BR_NO:gen_call_function_raw((void*)&dynrec_get_nof);break;
+-		case BR_B:gen_call_function_raw((void*)&dynrec_get_cf);break;
+-		case BR_NB:gen_call_function_raw((void*)&dynrec_get_ncf);break;
+-		case BR_Z:gen_call_function_raw((void*)&dynrec_get_zf);break;
+-		case BR_NZ:gen_call_function_raw((void*)&dynrec_get_nzf);break;
+-		case BR_BE:gen_call_function_raw((void*)&dynrec_get_cf_or_zf);break;
+-		case BR_NBE:gen_call_function_raw((void*)&dynrec_get_ncf_and_nzf);break;
+-
+-		case BR_S:gen_call_function_raw((void*)&dynrec_get_sf);break;
+-		case BR_NS:gen_call_function_raw((void*)&dynrec_get_nsf);break;
+-		case BR_P:gen_call_function_raw((void*)&dynrec_get_pf);break;
+-		case BR_NP:gen_call_function_raw((void*)&dynrec_get_npf);break;
+-		case BR_L:gen_call_function_raw((void*)&dynrec_get_sf_neq_of);break;
+-		case BR_NL:gen_call_function_raw((void*)&dynrec_get_sf_eq_of);break;
+-		case BR_LE:gen_call_function_raw((void*)&dynrec_get_zf_or_sf_neq_of);break;
+-		case BR_NLE:gen_call_function_raw((void*)&dynrec_get_nzf_and_sf_eq_of);break;
 +		case BR_O:return (void*)&dynrec_get_of;
 +		case BR_NO:return (void*)&dynrec_get_nof;
 +		case BR_B:return (void*)&dynrec_get_cf;
@@ -2513,7 +3186,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
 +		case BR_NL:return (void*)&dynrec_get_sf_eq_of;
 +		case BR_LE:return (void*)&dynrec_get_zf_or_sf_neq_of;
 +		case BR_NLE:return (void*)&dynrec_get_nzf_and_sf_eq_of;
-+	}
+ 	}
 +	return NULL;
 +}
 +
@@ -2541,24 +3214,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
 +	}
 +	DrcCond cond;
 +	bool sign=false;
- 	switch (btype) {
--		case BR_O:gen_call_function_raw((void*)&dynrec_get_of);break;
--		case BR_NO:gen_call_function_raw((void*)&dynrec_get_nof);break;
--		case BR_B:gen_call_function_raw((void*)&dynrec_get_cf);break;
--		case BR_NB:gen_call_function_raw((void*)&dynrec_get_ncf);break;
--		case BR_Z:gen_call_function_raw((void*)&dynrec_get_zf);break;
--		case BR_NZ:gen_call_function_raw((void*)&dynrec_get_nzf);break;
--		case BR_BE:gen_call_function_raw((void*)&dynrec_get_cf_or_zf);break;
--		case BR_NBE:gen_call_function_raw((void*)&dynrec_get_ncf_and_nzf);break;
--
--		case BR_S:gen_call_function_raw((void*)&dynrec_get_sf);break;
--		case BR_NS:gen_call_function_raw((void*)&dynrec_get_nsf);break;
--		case BR_P:gen_call_function_raw((void*)&dynrec_get_pf);break;
--		case BR_NP:gen_call_function_raw((void*)&dynrec_get_npf);break;
--		case BR_L:gen_call_function_raw((void*)&dynrec_get_sf_neq_of);break;
--		case BR_NL:gen_call_function_raw((void*)&dynrec_get_sf_eq_of);break;
--		case BR_LE:gen_call_function_raw((void*)&dynrec_get_zf_or_sf_neq_of);break;
--		case BR_NLE:gen_call_function_raw((void*)&dynrec_get_nzf_and_sf_eq_of);break;
++	switch (btype) {
 +		case BR_Z: cond=DRC_COND_E; break;
 +		case BR_NZ: cond=DRC_COND_NE; break;
 +		case BR_B: cond=DRC_COND_LU; break;
@@ -2572,7 +3228,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
 +		case BR_S: cond=DRC_COND_NEG; sign=true; break;
 +		case BR_NS: cond=DRC_COND_POS; sign=true; break;
 +		default: return false;
- 	}
++	}
 +	// with only the result known CF and OF are not available
 +	if (cl==CL_RES && btype!=BR_Z && btype!=BR_NZ && btype!=BR_S && btype!=BR_NS) return false;
 +
@@ -2605,7 +3261,7 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
  }
  
  
-@@ -1641,330 +2167,216 @@ static void DRC_CALL_CONV dynrec_std(void) {
+@@ -1641,330 +2190,216 @@ static void DRC_CALL_CONV dynrec_std(void) {
  }
  
  
@@ -2646,14 +3302,14 @@ diff --git a/src/cpu/core_dynrec/operators.h b/src/cpu/core_dynrec/operators.h
 -		count_left=(Bit16u)(count-CPU_Cycles);
 -		count=(Bit16u)CPU_Cycles;
 -		CPU_Cycles=0;
--	}
++		page=ofs/size+1;
++		wrap=index/size+1;
+ 	}
 -	for (;count>0;count--) {
 -		mem_writeb(di_base+reg_di,mem_readb(si_base+reg_si));
 -		reg_si+=add_index;
 -		reg_di+=add_index;
-+		page=ofs/size+1;
-+		wrap=index/size+1;
- 	}
+-	}
 -	return count_left;
 +	return page<wrap ? page : wrap;
  }

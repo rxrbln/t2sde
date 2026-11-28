@@ -1,0 +1,313 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/dosbox/vga-fastpath.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+vga: write fast paths for unmodified data in VGA write mode 0
+
+With write mode 0, no rotation, set/reset, raster operation or bit mask the
+host byte is expanded unchanged, ModeOperation returns ExpandTable[val]
+directly. Unchained writes of such data to a single plane (map mask 1, 2,
+4 or 8) are a plain byte store without reading the latch. The chained and
+unchained handlers override the checked writes, VGA memory raises no
+faults, saving a further virtual call per access.
+
+While the unchained handler is mapped without paging and writes of
+unmodified data go to a single plane, a guest offset in the window maps to
+vga.mem.linear+bank*4+plane+offset*4. VGA_DirectWrite describes this
+window for the dynamic core, updated on handler setup, map mask, graphics
+mode and paging changes.
+
+Releasing a code page of the dynamic cores clears the TLB entries of the
+linear pages mapped to its physical page only (PAGING_UnlinkPhysPage,
+declared with the generic dynrec changes) instead of the whole TLB.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+diff --git a/include/vga.h b/include/vga.h
+--- a/include/vga.h
++++ b/include/vga.h
+@@ -1,5 +1,6 @@
+  /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -101,6 +102,8 @@ typedef struct {
+ 	Bit8u color_compare;
+ 	Bit8u data_rotate;
+ 	Bit8u raster_op;
++	bool write_copy;		// write mode 0 without data changing options
++	Bit8u map_plane1;		// single plane enabled by the map mask plus one, else 0
+ 
+ 	Bit32u full_bit_mask;
+ 	Bit32u full_map_mask;
+@@ -449,6 +452,17 @@ void VGA_KillDrawing(void);
+ 
+ extern VGA_Type vga;
+ 
++// unchained byte writes of unmodified data to a single plane as direct host
++// stores for the dynamic core: linear start+o with o<size goes to base[o*4]
++struct VGA_DirectWrite {
++	Bit32u start;
++	Bit32u size;		// 0 when disabled
++	Bit8u * base;
++};
++extern VGA_DirectWrite vga_direct;
++void VGA_UpdateDirectWrite(void);
++void VGA_PagingChanged(void);
++
+ /* Support for modular SVGA implementation */
+ /* Video mode extra data to be passed to FinishSetMode_SVGA().
+    This structure will be in flux until all drivers (including S3)
+diff --git a/src/cpu/paging.cpp b/src/cpu/paging.cpp
+--- a/src/cpu/paging.cpp
++++ b/src/cpu/paging.cpp
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -25,6 +26,7 @@
+ #include "dosbox.h"
+ #include "mem.h"
+ #include "paging.h"
++#include "vga.h"
+ #include "regs.h"
+ #include "lazyflags.h"
+ #include "cpu.h"
+@@ -667,6 +669,23 @@ void PAGING_ClearTLB(void) {
+ 	paging.links.used=0;
+ }
+ 
++// unlink the linear pages mapped to a physical page instead of clearing the whole TLB
++void PAGING_UnlinkPhysPage(Bitu phys_page) {
++	Bit32u * entries=&paging.links.entries[0];
++	for (Bitu i=0;i<paging.links.used;) {
++		Bitu page=entries[i];
++		if (paging.tlb.phys_page[page]!=phys_page) {
++			i++;
++			continue;
++		}
++		paging.tlb.read[page]=0;
++		paging.tlb.write[page]=0;
++		paging.tlb.readhandler[page]=&init_page_handler;
++		paging.tlb.writehandler[page]=&init_page_handler;
++		entries[i]=entries[--paging.links.used];
++	}
++}
++
+ void PAGING_UnlinkPages(Bitu lin_page,Bitu pages) {
+ 	for (;pages>0;pages--) {
+ 		paging.tlb.read[lin_page]=0;
+@@ -767,6 +786,22 @@ void PAGING_ClearTLB(void) {
+ 	paging.links.used=0;
+ }
+ 
++void PAGING_UnlinkPhysPage(Bitu phys_page) {
++	Bit32u * entries=&paging.links.entries[0];
++	for (Bitu i=0;i<paging.links.used;) {
++		tlb_entry *entry = get_tlb_entry(entries[i]<<12);
++		if (entry->phys_page!=phys_page) {
++			i++;
++			continue;
++		}
++		entry->read=0;
++		entry->write=0;
++		entry->readhandler=&init_page_handler;
++		entry->writehandler=&init_page_handler;
++		entries[i]=entries[--paging.links.used];
++	}
++}
++
+ void PAGING_UnlinkPages(Bitu lin_page,Bitu pages) {
+ 	for (;pages>0;pages--) {
+ 		tlb_entry *entry = get_tlb_entry(lin_page<<12);
+@@ -853,6 +888,8 @@ void PAGING_Enable(bool enabled) {
+ 	/* If paging is disable we work from a default paging table */
+ 	if (paging.enabled==enabled) return;
+ 	paging.enabled=enabled;
++	// the direct VGA writes assume linear equals physical addresses
++	VGA_PagingChanged();
+ 	if (enabled) {
+ 		if (GCC_UNLIKELY(cpudecoder==CPU_Core_Simple_Run)) {
+ //			LOG_MSG("CPU core simple won't run this game,switching to normal");
+diff --git a/src/hardware/vga_gfx.cpp b/src/hardware/vga_gfx.cpp
+--- a/src/hardware/vga_gfx.cpp
++++ b/src/hardware/vga_gfx.cpp
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -189,6 +190,11 @@ static void write_p3cf(Bitu port,Bitu val,Bitu iolen) {
+ 		LOG(LOG_VGAMISC,LOG_NORMAL)("VGA:3CF:Write %2X to illegal index %2X",val,gfx(index));
+ 		break;
+ 	}
++	// write mode 0 reduces to the expanded host data
++	vga.config.write_copy=vga.config.write_mode==0 && vga.config.data_rotate==0 &&
++		vga.config.full_enable_set_reset==0 && vga.config.raster_op==0 &&
++		vga.config.full_bit_mask==0xffffffff;
++	VGA_UpdateDirectWrite();
+ }
+ 
+ static Bitu read_p3cf(Bitu port,Bitu iolen) {
+diff --git a/src/hardware/vga_memory.cpp b/src/hardware/vga_memory.cpp
+--- a/src/hardware/vga_memory.cpp
++++ b/src/hardware/vga_memory.cpp
+@@ -97,6 +97,7 @@ INLINE static Bit32u RasterOp(Bit32u input,Bit32u mask) {
+ 
+ INLINE static Bit32u ModeOperation(Bit8u val) {
+ 	Bit32u full;
++	if (GCC_LIKELY(vga.config.write_copy)) return ExpandTable[val];
+ 	switch (vga.config.write_mode) {
+ 	case 0x00:
+ 		// Write Mode 0: In this mode, the host data is first rotated as per the Rotate Count field, then the Enable Set/Reset mechanism selects data from this or the Set/Reset field. Then the selected Logical Operation is performed on the resulting data and the data in the latch register. Then the Bit Mask field is used to select which bits come from the resulting data and which come from the latch register. Finally, only the bit planes enabled by the Memory Plane Write Enable field are written to memory. 
+@@ -470,11 +471,20 @@ public:
+ 		writeBlock<true>( addr, NULL, val, size, len );
+ 		return true;
+ 	}
++	// checked writes without a further virtual call, VGA memory raises no faults
++	bool writeb_checked(PhysPt addr,Bitu val) { VGA_ChainedVGA_Handler::writeb(addr,val); return false; }
++	bool writew_checked(PhysPt addr,Bitu val) { VGA_ChainedVGA_Handler::writew(addr,val); return false; }
++	bool writed_checked(PhysPt addr,Bitu val) { VGA_ChainedVGA_Handler::writed(addr,val); return false; }
+ };
+ 
+ class VGA_UnchainedVGA_Handler : public VGA_UnchainedRead_Handler {
+ public:
+ 	void writeHandler( PhysPt addr, Bit8u val ) {
++		// unmodified data to a single plane is a byte store without a load
++		if (GCC_LIKELY(vga.config.write_copy && vga.config.map_plane1)) {
++			vga.mem.linear[(addr<<2)+vga.config.map_plane1-1]=val;
++			return;
++		}
+ 		Bit32u data=ModeOperation(val);
+ 		VGA_Latch pixels;
+ 		pixels.d=((Bit32u*)vga.mem.linear)[addr];
+@@ -531,6 +541,10 @@ public:
+ 		writeBlock<true>( addr, NULL, val, size, len );
+ 		return true;
+ 	}
++	// checked writes without a further virtual call, VGA memory raises no faults
++	bool writeb_checked(PhysPt addr,Bitu val) { VGA_UnchainedVGA_Handler::writeb(addr,val); return false; }
++	bool writew_checked(PhysPt addr,Bitu val) { VGA_UnchainedVGA_Handler::writew(addr,val); return false; }
++	bool writed_checked(PhysPt addr,Bitu val) { VGA_UnchainedVGA_Handler::writed(addr,val); return false; }
+ };
+ 
+ class VGA_TEXT_PageHandler : public PageHandler {
+@@ -828,9 +842,46 @@ void VGA_ChangedBank(void) {
+ 	VGA_SetupHandlers();
+ }
+ 
++VGA_DirectWrite vga_direct;
++static Bitu vga_direct_window;		// bytes of the unchained window at vgapages.base, 0 if none
++
++void VGA_UpdateDirectWrite(void) {
++	if (!vga_direct_window || !vga.config.write_copy || !vga.config.map_plane1) {
++		vga_direct.size=0;
++		return;
++	}
++	vga_direct.base=vga.mem.linear+(vga.svga.bank_write_full<<2)+vga.config.map_plane1-1;
++	vga_direct.size=(Bit32u)vga_direct_window;
++}
++
++// the unchained window maps linearly when no offset wraps and paging is off
++static PageHandler * vga_direct_handler;
++static Bitu vga_direct_pages;
++static void VGA_SetupDirectWrite(PageHandler * handler,Bitu pages) {
++	vga_direct_handler=handler;
++	vga_direct_pages=pages;
++	vga_direct_window=0;
++#ifndef VGA_KEEP_CHANGES
++	if (handler==&vgaph.uvga && !paging.enabled) {
++		Bitu size=pages*4096;
++		if (size>vgapages.mask+1) size=vgapages.mask+1;
++		if (vga.svga.bank_write_full+size<=(Bitu)(vga.vmemwrap>>2)) {
++			vga_direct.start=(Bit32u)(vgapages.base<<12);
++			vga_direct_window=size;
++		}
++	}
++#endif
++	VGA_UpdateDirectWrite();
++}
++
++void VGA_PagingChanged(void) {
++	VGA_SetupDirectWrite(vga_direct_handler,vga_direct_pages);
++}
++
+ void VGA_SetupHandlers(void) {
+ 	vga.svga.bank_read_full = vga.svga.bank_read*vga.svga.bank_size;
+ 	vga.svga.bank_write_full = vga.svga.bank_write*vga.svga.bank_size;
++	VGA_SetupDirectWrite(0,0);
+ 
+ 	PageHandler *newHandler;
+ 	switch (machine) {
+@@ -936,12 +987,14 @@ void VGA_SetupHandlers(void) {
+ 			break;
+ 		}
+ 		MEM_SetPageHandler(VGA_PAGE_A0, 32, newHandler );
++		VGA_SetupDirectWrite(newHandler,32);
+ 		break;
+ 	case 1:
+ 		vgapages.base = VGA_PAGE_A0;
+ 		vgapages.mask = 0xffff;
+ 		MEM_SetPageHandler( VGA_PAGE_A0, 16, newHandler );
+ 		MEM_ResetPageHandler( VGA_PAGE_B0, 16);
++		VGA_SetupDirectWrite(newHandler,16);
+ 		break;
+ 	case 2:
+ 		vgapages.base = VGA_PAGE_B0;
+@@ -949,6 +1002,7 @@ void VGA_SetupHandlers(void) {
+ 		MEM_SetPageHandler( VGA_PAGE_B0, 8, newHandler );
+ 		MEM_ResetPageHandler( VGA_PAGE_A0, 16 );
+ 		MEM_ResetPageHandler( VGA_PAGE_B8, 8 );
++		VGA_SetupDirectWrite(newHandler,8);
+ 		break;
+ 	case 3:
+ 		vgapages.base = VGA_PAGE_B8;
+@@ -956,10 +1010,13 @@ void VGA_SetupHandlers(void) {
+ 		MEM_SetPageHandler( VGA_PAGE_B8, 8, newHandler );
+ 		MEM_ResetPageHandler( VGA_PAGE_A0, 16 );
+ 		MEM_ResetPageHandler( VGA_PAGE_B0, 8 );
++		VGA_SetupDirectWrite(newHandler,8);
+ 		break;
+ 	}
+-	if(svgaCard == SVGA_S3Trio && (vga.s3.ext_mem_ctrl & 0x10))
++	if(svgaCard == SVGA_S3Trio && (vga.s3.ext_mem_ctrl & 0x10)) {
+ 		MEM_SetPageHandler(VGA_PAGE_A0, 16, &vgaph.mmio);
++		VGA_SetupDirectWrite(0,0);
++	}
+ range_done:
+ 	PAGING_ClearTLB();
+ }
+diff --git a/src/hardware/vga_seq.cpp b/src/hardware/vga_seq.cpp
+--- a/src/hardware/vga_seq.cpp
++++ b/src/hardware/vga_seq.cpp
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -67,6 +68,14 @@ void write_p3c5(Bitu /*port*/,Bitu val,Bitu iolen) {
+ 		seq(map_mask)=val & 15;
+ 		vga.config.full_map_mask=FillTable[val & 15];
+ 		vga.config.full_not_map_mask=~vga.config.full_map_mask;
++		switch (val & 15) {
++		case 1: vga.config.map_plane1=1; break;
++		case 2: vga.config.map_plane1=2; break;
++		case 4: vga.config.map_plane1=3; break;
++		case 8: vga.config.map_plane1=4; break;
++		default: vga.config.map_plane1=0; break;
++		}
++		VGA_UpdateDirectWrite();
+ 		/*
+ 			0  Enable writes to plane 0 if set
+ 			1  Enable writes to plane 1 if set

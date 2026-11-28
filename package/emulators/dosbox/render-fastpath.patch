@@ -1,0 +1,107 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/dosbox/render-fastpath.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+render: 8-bit scalers convert changed pixels four per source dword
+
+The changed part of a line is read and stored to the line cache a dword at
+a time with the palette lookups of its four pixels unrolled. The start line
+handler compares lines with memcmp.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+diff --git a/src/gui/render.cpp b/src/gui/render.cpp
+--- a/src/gui/render.cpp
++++ b/src/gui/render.cpp
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -19,6 +20,7 @@
+ /* $Id: render.cpp,v 1.60 2009-04-26 19:14:50 harekiet Exp $ */
+ 
+ #include <sys/types.h>
++#include <string.h>
+ #include <assert.h>
+ #include <math.h>
+ 
+@@ -98,22 +100,16 @@ static void RENDER_EmptyLineHandler(const void * src) {
+ }
+ 
+ static void RENDER_StartLineHandler(const void * s) {
+-	if (s) {
+-		const Bitu *src = (Bitu*)s;
+-		Bitu *cache = (Bitu*)(render.scale.cacheRead);
+-		for (Bits x=render.src.start;x>0;) {
+-			if (GCC_UNLIKELY(src[0] != cache[0])) {
+-				if (!GFX_StartUpdate( render.scale.outWrite, render.scale.outPitch )) {
+-					RENDER_DrawLine = RENDER_EmptyLineHandler;
+-					return;
+-				}
+-				render.scale.outWrite += render.scale.outPitch * Scaler_ChangedLines[0];
+-				RENDER_DrawLine = render.scale.lineHandler;
+-				RENDER_DrawLine( s );
+-				return;
+-			}
+-			x--; src++; cache++;
++	// unchanged lines are compared with the vectorized library memcmp
++	if (s && memcmp(s,render.scale.cacheRead,render.src.start*sizeof(Bitu))) {
++		if (!GFX_StartUpdate( render.scale.outWrite, render.scale.outPitch )) {
++			RENDER_DrawLine = RENDER_EmptyLineHandler;
++			return;
+ 		}
++		render.scale.outWrite += render.scale.outPitch * Scaler_ChangedLines[0];
++		RENDER_DrawLine = render.scale.lineHandler;
++		RENDER_DrawLine( s );
++		return;
+ 	}
+ 	render.scale.cacheRead += render.scale.cachePitch;
+ 	Scaler_ChangedLines[0] += Scaler_Aspect[ render.scale.inLine ];
+diff --git a/src/gui/render_simple.h b/src/gui/render_simple.h
+--- a/src/gui/render_simple.h
++++ b/src/gui/render_simple.h
+@@ -1,5 +1,6 @@
+ /*
+  *  Copyright (C) 2002-2010  The DOSBox Team
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
+  *
+  *  This program is free software; you can redistribute it and/or modify
+  *  it under the terms of the GNU General Public License as published by
+@@ -77,7 +78,31 @@ static void conc4d(SCALERNAME,SBPP,DBPP,R)(const void *s) {
+ #endif
+ #endif //defined(SCALERLINEAR)
+ 			hadChange = 1;
+-			for (Bitu i = x > 32 ? 32 : x;i>0;i--,x--) {
++			Bitu i = x > 32 ? 32 : x;
++#if (SBPP == 8) || (SBPP == 9)
++			// four pixels per source dword, the line cache is updated as a whole
++			for (;i>=4;i-=4,x-=4) {
++				const Bit32u S4 = *(Bit32u const*)src;
++				*(Bit32u*)cache = S4;
++				src+=4;cache+=4;
++#if defined(WORDS_BIGENDIAN)
++#define SCALER_PIXEL4(_N) { const PTYPE P = PMAKE((Bit8u)(S4 >> (24-8*(_N)))); SCALER_PIXEL4_STORE }
++#else
++#define SCALER_PIXEL4(_N) { const PTYPE P = PMAKE((Bit8u)(S4 >> (8*(_N)))); SCALER_PIXEL4_STORE }
++#endif
++#if (SCALERHEIGHT > 2)
++#define SCALER_PIXEL4_STORE SCALERFUNC; line0 += SCALERWIDTH; line1 += SCALERWIDTH; line2 += SCALERWIDTH;
++#elif (SCALERHEIGHT > 1)
++#define SCALER_PIXEL4_STORE SCALERFUNC; line0 += SCALERWIDTH; line1 += SCALERWIDTH;
++#else
++#define SCALER_PIXEL4_STORE SCALERFUNC; line0 += SCALERWIDTH;
++#endif
++				SCALER_PIXEL4(0) SCALER_PIXEL4(1) SCALER_PIXEL4(2) SCALER_PIXEL4(3)
++#undef SCALER_PIXEL4
++#undef SCALER_PIXEL4_STORE
++			}
++#endif
++			for (;i>0;i--,x--) {
+ 				const SRCTYPE S = *src;
+ 				*cache = S;
+ 				src++;cache++;
