@@ -8,6 +8,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <inttypes.h>
@@ -26,9 +27,12 @@
 int main(int argc, char ** argv) {
 	uint64_t size=0;
 	struct stat st;
-	char fn[PATH_MAX];
+	char buf[PATH_MAX], *fn, *n;
 	if (argc > 1) chdir(argv[1]);
-	while ( scanf("%*s %s",fn) == 1 ) {
+	/* "pkg: file name" lines, the file name may contain spaces */
+	while ( fgets(buf, sizeof(buf), stdin) != NULL ) {
+		if ( (fn = strchr(buf, ' ')) == NULL ) continue;
+		if ( (n = strchr(++fn, '\n')) != NULL ) *n = '\0';
 		if ( lstat(fn,&st) ) continue;
 		if ( S_ISREG(st.st_mode) ) size+=st.st_size;
 		else size+=512; /* Every file has ~512 bytes metadata */
