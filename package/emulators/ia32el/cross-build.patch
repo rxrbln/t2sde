@@ -1,0 +1,733 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/ia32el/cross-build.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+Cross compile the build time generators and use the sysroot headers.
+
+The generated headers were created by running target binaries during the build:
+
+  /bin/sh: ./make_ia32_ioctl_h: not executable: 64-bit ELF file
+  ia32_ioctl.c:68:25: error: storage size of 'ifc32' isn't known
+
+Emit the target values via the compiler's assembler output (-S), lay out the
+ioctl hash table with a build host tool, and include =/usr/include from the
+sysroot instead of the build host's /usr/include in the loader.
+
+diff --git a/ia32toia64/Makefile b/ia32toia64/Makefile
+index c9ae666..f2a36be 100644
+--- a/ia32toia64/Makefile
++++ b/ia32toia64/Makefile
+@@ -111,10 +111,16 @@ ifeq ($(MODE), debug)
+ else # no debug
+   ILIBS=../ia32x_utils/bin.release/libia32x_utils.a
+ endif
+-make_ia32_ioctl_h: make_ia32_ioctl_h.c ia32_ioctl_prototype.h $(ILIBS)	
+-	$(CC) $(CFLAGS_RELEASE) $(INCDIRS) -o $@ $< $(ILIBS)
+-ia32_ioctl.h: make_ia32_ioctl_h
+-	$(shell ./$< > $@)
++# target values via the compiler's asm output, table layout by a build host tool
++BUILDCC ?= $(CC)
++ia32_ioctl.list: make_ia32_ioctl_h.c ia32_ioctl_prototype.h
++	$(CC) $(INCDIRS) -DIOCTL_EMIT -S -o $@.s $<
++	sed -n 's/^[[:space:]]*->//p' $@.s > $@
++	rm -f $@.s
++make_ia32_ioctl_h: make_ia32_ioctl_h.c
++	$(BUILDCC) -o $@ $<
++ia32_ioctl.h: make_ia32_ioctl_h ia32_ioctl.list
++	./make_ia32_ioctl_h < ia32_ioctl.list
+ 
+ Makefile.list Makefile.rules: 
+ 	touch ia32_ioctl.h
+@@ -127,7 +133,7 @@ tags: $(SRCS) $(HDRS)
+ .PHONY: clean realclean
+ 
+ clean:
+-	-rm -rf bin.release/* bin.debug/* pp_* make_ia32_ioctl_h ia32_ioctl.h
++	-rm -rf bin.release/* bin.debug/* pp_* make_ia32_ioctl_h ia32_ioctl.h ia32_ioctl.list ia32_ioctl.list.s
+ 
+ realclean:
+ 	@$(MAKE) --no-print-directory clean
+diff --git a/ia32toia64/make_ia32_ioctl_h.c b/ia32toia64/make_ia32_ioctl_h.c
+index 5c19912..2fe7174 100644
+--- a/ia32toia64/make_ia32_ioctl_h.c
++++ b/ia32toia64/make_ia32_ioctl_h.c
+@@ -31,228 +31,31 @@
+  *
+  * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ */
+-#pragma GCC diagnostic ignored "-Wimplicit-function-declaration"
+ 
+-#include "ia32_ioctl_prototype.h"
+-#include <ia32x_utils.h>
+-
+-#define MAX_HANDLER_NAME_LENGTH		256
+-#define MAX_IOCTLCMD_NAME_LENGTH	MAX_HANDLER_NAME_LENGTH
+-#define MAX_BUFF_SIZE	4096
+-
+-extern void * malloc (size_t);
+-extern char *strcpy(char *dest, const char *src);
+-extern void *memset(void *s, int c, size_t n);
+-extern void free(void *ptr);
+-extern int snprintf(char *str, size_t size, const char *format, ...);
+-extern void exit(int status);
+-
+-
+-static inline void insert_func_name (char * func_name);
+-static int insert_ht (unsigned int cmd,
+-		char * cmd_name,
+-		unsigned int new_cmd,
+-		char * new_cmd_name,
+-		char * handler_name);
+-static int setup_ioctl_handler_table (void);
+-struct ioctl_entry * get_ioctl_entry_by_index (long idx);
++/*
++ * Cross compilable in two steps: with -DIOCTL_EMIT the target compiler emits
++ * the ioctl values (-S only), the build host program lays out the hash table.
++ */
+ 
+-struct func_name{
+-	char name[MAX_HANDLER_NAME_LENGTH];
+-	struct func_name * next;
+-};
+-struct func_name * p_func_name_list = NULL;
++#ifdef IOCTL_EMIT
+ 
+-inline void insert_func_name (char * func_name)
+-{
+-	struct func_name * p = NULL, * q = NULL;
+-	if (p_func_name_list == NULL) {
+-		p_func_name_list = (struct func_name*)malloc(sizeof(struct func_name));
+-		strcpy(p_func_name_list->name, "NULL");	/* no need to declare NULL*/
+-		p_func_name_list->next = NULL;
+-	}
+-	
+-	p = p_func_name_list;
+-	while (p) {
+-		if (strcmp(p->name, func_name) == 0)
+-			return;
+-		q = p;
+-		p = p->next;
+-	}
+-	p = (struct func_name*)malloc(sizeof(struct func_name));
+-	strcpy(p->name, func_name);
+-	p->next = NULL;
+-	q->next = p;
+-	return;
+-}
+-
+-struct ioctl_entry {
+-	unsigned int	cmd;
+-	unsigned int	new_cmd;
+-	unsigned long	hash;
+-	long		index;
+-	long		next_index;
+-	char cmd_name[MAX_IOCTLCMD_NAME_LENGTH];
+-	char new_cmd_name[MAX_IOCTLCMD_NAME_LENGTH];
+-	char handler_name[MAX_HANDLER_NAME_LENGTH];
+-	struct ioctl_entry *next;
+-};
++#include "ia32_ioctl_prototype.h"
++#include <ia32x_utils.h>
+ 
+-unsigned char ioctl32_unused_hash_value_table[IOCTL_ARRAY_DEFAULT_SIZE];
+-struct ioctl_entry * ioctl32_hash_table_list = NULL;
+-long ioctl_entry_array_length = IOCTL_ARRAY_DEFAULT_SIZE;
+-long unused_ioctl_entry_number = IOCTL_ARRAY_DEFAULT_SIZE;
++#define IOCTL_ENTRY(cmd, cmd_name, new_cmd, new_cmd_name, handler) \
++	asm volatile ("\n->%0 %1 " cmd_name "|" new_cmd_name "|" handler : : "i" (cmd), "i" (new_cmd))
++#define insert_ht(...) IOCTL_ENTRY (__VA_ARGS__)
+ 
+ #define IOCTL_NORMAL(cmd, handler)	(cmd), #cmd, (cmd)/*new_cmd is the same as cmd*/, "", #handler
+ #define IOCTL_NEWCMD(cmd, newcmd, handler)	(cmd), #cmd, (newcmd), #newcmd, #handler
+ #define IOCTL_NEWCMD_ONLY(cmd, newcmd)	\
+ 				(cmd), #cmd, (newcmd), #newcmd, "NULL"
+ 
+-/*
+- * Insert ioctl handler item into hash table
+- */
+-int insert_ht(unsigned int cmd, char * cmd_name, unsigned int new_cmd,
+-		char * new_cmd_name, char * handler_name)
+-{
+-	struct ioctl_entry * p = (struct ioctl_entry *) malloc (sizeof(struct ioctl_entry));
+-	struct ioctl_entry * q = NULL, * k = NULL;
+-
+-	if (p == NULL) {
+-		fprintf (stdout, "NO MEMORY!\n");
+-		exit(1);
+-	}
+-	
+-	p->cmd = cmd;
+-	strcpy(p->cmd_name, cmd_name);
+-	p->new_cmd = new_cmd;
+-	strcpy(p->new_cmd_name, new_cmd_name);
+-	p->hash = ioctl_hash_value(cmd);
+-	strcpy(p->handler_name, handler_name);
+-	p->next = NULL;
+-	p->index = -1;
+-	p->next_index = -1;
+-
+-	if (!ioctl32_hash_table_list) {
+-		ioctl32_hash_table_list = p;
+-	}
+-	else if (ioctl32_hash_table_list->hash >= p->hash) {
+-		p->next = ioctl32_hash_table_list;
+-		ioctl32_hash_table_list = p;
+-	} else {
+-		q = ioctl32_hash_table_list;
+-		while(q && (q->hash < p->hash)) {
+-			k = q;
+-			q = q->next;
+-		}
+-		q = k->next;
+-		k->next = p;
+-		p->next = q;
+-	}
+-
+-	if (ioctl32_unused_hash_value_table[p->hash] == 0) {
+-		unused_ioctl_entry_number--;
+-		ioctl32_unused_hash_value_table[p->hash] = 1;
+-		p->index = p->hash;
+-	}
+-	/* the handler func declaration */
+-	if (p->handler_name) {
+-		insert_func_name(p->handler_name);
+-	}
+-	return 0;
+-}
+-
+-int setup_ioctl_handler_table(void)
++void ioctl_list (void);
++void ioctl_list (void)
+ {
+-	struct ioctl_entry * p = ioctl32_hash_table_list;
+-	long i;
+-	int unfound;
+-	ioctl_entry_array_length = IOCTL_ARRAY_DEFAULT_SIZE;
+-	
++	asm volatile ("\n->size %0" : : "i" (IOCTL_ARRAY_DEFAULT_SIZE));
+ 
+-	if (p == NULL) {
+-		fprintf (stdout, "There is no ioctl handlers!\n");
+-		return 1;
+-	}
+-
+-	/*set up the array index*/
+-	while (p) {
+-		if (p->index != -1) {
+-			p = p->next;
+-			continue;
+-		}
+-
+-		if (unused_ioctl_entry_number <= 0) {
+-			/*expand the array is needed*/
+-			p->index = ioctl_entry_array_length;
+-			ioctl_entry_array_length++;
+-		} else {
+-			unfound = 1;
+-			for (i = 0 ; (i < IOCTL_ARRAY_DEFAULT_SIZE) && unfound ; i++) {
+-				if (ioctl32_unused_hash_value_table[i] == 0) {
+-					p->index = i;
+-					ioctl32_unused_hash_value_table[i] = 1;
+-					unused_ioctl_entry_number--;
+-					unfound = 0;
+-				}
+-			}
+-			if (unfound == 1) {
+-				fprintf (stdout, "The array is crushed!\n");
+-				return 1;
+-			}
+-		}
+-		p = p->next;
+-	}
+-	/*set up the array link*/
+-	p = ioctl32_hash_table_list;
+-	while (p) {
+-		struct ioctl_entry * head, * tail;
+-		assert (p->index != -1);
+-		if (p->hash != (unsigned long) p->index) {
+-			p = p->next;
+-			continue;
+-		}
+-		tail = p;
+-		head = ioctl32_hash_table_list;
+-
+-		while(head) {
+-			if ((head != tail) && (head != p) && (head->hash == tail->hash)) {
+-				tail->next_index = head->index;
+-				tail = head;
+-			}
+-			head = head->next;
+-		}
+-                p = p->next;
+-        }
+-
+-	return 0;
+-}
+-
+-struct ioctl_entry * get_ioctl_entry_by_index(long idx)
+-{
+-	struct ioctl_entry * p = ioctl32_hash_table_list;
+-	
+-	while (p) {
+-		if (p->index == idx) {
+-			return p;
+-		}
+-		p = p->next;
+-	}
+-	
+-	return NULL;
+-}
+-
+-
+-int main(int argc, char ** argv, char ** envp)
+-{
+-	long i;
+-	FILE * fpout;
+-	struct func_name * p, * q;
+-	struct ioctl_entry * k;
+-	char buff[MAX_BUFF_SIZE];
+-	char end_of_export_part[] = "#define	end_of_exportable_part\n";
+-
+-	memset((void*)ioctl32_unused_hash_value_table, 0, sizeof(unsigned char) * IOCTL_ARRAY_DEFAULT_SIZE);
+-	
+ 	insert_ht(IOCTL_NORMAL(SIOCGIFCONF, ifconf_ioctl32));
+ 	insert_ht(IOCTL_NEWCMD(VFAT_IOCTL_READDIR_BOTH32, VFAT_IOCTL_READDIR_BOTH, vfat_ioctl32));
+ 	insert_ht(IOCTL_NEWCMD(VFAT_IOCTL_READDIR_SHORT32, VFAT_IOCTL_READDIR_SHORT, vfat_ioctl32));
+@@ -398,22 +201,278 @@ int main(int argc, char ** argv, char ** envp)
+ 	insert_ht(IOCTL_NORMAL(SONET_GETFRAMING, atmif_sioc_ioctl32));
+ 	insert_ht(IOCTL_NORMAL(SONET_GETFRSENSE, atmif_sioc_ioctl32));
+ #endif
+-	
++}
++
++#else /* ! IOCTL_EMIT */
++
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++struct func_name{
++	char * name;
++	struct func_name * next;
++};
++struct func_name * p_func_name_list = NULL;
++
++struct ioctl_entry {
++	unsigned int	cmd;
++	unsigned int	new_cmd;
++	unsigned long	hash;
++	long		index;
++	long		next_index;
++	char * cmd_name;
++	char * new_cmd_name;
++	char * handler_name;
++	struct ioctl_entry *next;
++};
++
++static unsigned char * ioctl32_unused_hash_value_table = NULL;
++static struct ioctl_entry * ioctl32_hash_table_list = NULL;
++static long ioctl_array_default_size = 0;
++static long ioctl_entry_array_length = 0;
++static long unused_ioctl_entry_number = 0;
++
++static void * xmalloc (size_t size)
++{
++	void * p = calloc (1, size);
++
++	if (p == NULL) {
++		fprintf (stderr, "NO MEMORY!\n");
++		exit (1);
++	}
++	return p;
++}
++
++static char * xstrdup (const char * s)
++{
++	char * p = strdup (s);
++
++	if (p == NULL) {
++		fprintf (stderr, "NO MEMORY!\n");
++		exit (1);
++	}
++	return p;
++}
++
++/* must match ioctl_hash_value () in ia32_ioctl_prototype.h */
++static unsigned long ioctl_hash_value (unsigned cmd)
++{
++	return (cmd % ioctl_array_default_size);
++}
++
++static void insert_func_name (const char * func_name)
++{
++	struct func_name * p = NULL, * q = NULL;
++	if (p_func_name_list == NULL) {
++		p_func_name_list = xmalloc (sizeof (struct func_name));
++		p_func_name_list->name = xstrdup ("NULL");	/* no need to declare NULL*/
++		p_func_name_list->next = NULL;
++	}
++
++	p = p_func_name_list;
++	while (p) {
++		if (strcmp(p->name, func_name) == 0)
++			return;
++		q = p;
++		p = p->next;
++	}
++	p = xmalloc (sizeof (struct func_name));
++	p->name = xstrdup (func_name);
++	p->next = NULL;
++	q->next = p;
++}
++
++/*
++ * Insert ioctl handler item into hash table
++ */
++static void insert_ht(unsigned int cmd, const char * cmd_name, unsigned int new_cmd,
++		const char * new_cmd_name, const char * handler_name)
++{
++	struct ioctl_entry * p = xmalloc (sizeof (struct ioctl_entry));
++	struct ioctl_entry * q = NULL, * k = NULL;
++
++	p->cmd = cmd;
++	p->cmd_name = xstrdup (cmd_name);
++	p->new_cmd = new_cmd;
++	p->new_cmd_name = xstrdup (new_cmd_name);
++	p->hash = ioctl_hash_value(cmd);
++	p->handler_name = xstrdup (handler_name);
++	p->next = NULL;
++	p->index = -1;
++	p->next_index = -1;
++
++	if (!ioctl32_hash_table_list) {
++		ioctl32_hash_table_list = p;
++	}
++	else if (ioctl32_hash_table_list->hash >= p->hash) {
++		p->next = ioctl32_hash_table_list;
++		ioctl32_hash_table_list = p;
++	} else {
++		q = ioctl32_hash_table_list;
++		while(q && (q->hash < p->hash)) {
++			k = q;
++			q = q->next;
++		}
++		q = k->next;
++		k->next = p;
++		p->next = q;
++	}
++
++	if (ioctl32_unused_hash_value_table[p->hash] == 0) {
++		unused_ioctl_entry_number--;
++		ioctl32_unused_hash_value_table[p->hash] = 1;
++		p->index = p->hash;
++	}
++	/* the handler func declaration */
++	insert_func_name(p->handler_name);
++}
++
++static int setup_ioctl_handler_table(void)
++{
++	struct ioctl_entry * p = ioctl32_hash_table_list;
++	long i;
++	int unfound;
++	ioctl_entry_array_length = ioctl_array_default_size;
++
++	if (p == NULL) {
++		fprintf (stderr, "There is no ioctl handlers!\n");
++		return 1;
++	}
++
++	/*set up the array index*/
++	while (p) {
++		if (p->index != -1) {
++			p = p->next;
++			continue;
++		}
++
++		if (unused_ioctl_entry_number <= 0) {
++			/*expand the array is needed*/
++			p->index = ioctl_entry_array_length;
++			ioctl_entry_array_length++;
++		} else {
++			unfound = 1;
++			for (i = 0 ; (i < ioctl_array_default_size) && unfound ; i++) {
++				if (ioctl32_unused_hash_value_table[i] == 0) {
++					p->index = i;
++					ioctl32_unused_hash_value_table[i] = 1;
++					unused_ioctl_entry_number--;
++					unfound = 0;
++				}
++			}
++			if (unfound == 1) {
++				fprintf (stderr, "The array is crushed!\n");
++				return 1;
++			}
++		}
++		p = p->next;
++	}
++	/*set up the array link*/
++	p = ioctl32_hash_table_list;
++	while (p) {
++		struct ioctl_entry * head, * tail;
++		if (p->hash != (unsigned long) p->index) {
++			p = p->next;
++			continue;
++		}
++		tail = p;
++		head = ioctl32_hash_table_list;
++
++		while(head) {
++			if ((head != tail) && (head != p) && (head->hash == tail->hash)) {
++				tail->next_index = head->index;
++				tail = head;
++			}
++			head = head->next;
++		}
++                p = p->next;
++        }
++
++	return 0;
++}
++
++static struct ioctl_entry * get_ioctl_entry_by_index(long idx)
++{
++	struct ioctl_entry * p = ioctl32_hash_table_list;
++
++	while (p) {
++		if (p->index == idx) {
++			return p;
++		}
++		p = p->next;
++	}
++
++	return NULL;
++}
++
++/* input lines: "size <n>" first, then "<cmd> <new_cmd> <cmd_name>|<new_cmd_name>|<handler>" */
++static int read_ioctl_list (FILE * fp)
++{
++	char * line = NULL, * names, * new_cmd_name, * handler_name;
++	size_t line_size = 0;
++	long long cmd, new_cmd;
++	int n;
++
++	while (getline (&line, &line_size, fp) > 0) {
++		line[strcspn (line, "\n")] = '\0';
++		if (ioctl_array_default_size == 0) {
++			if (sscanf (line, "size %ld", &ioctl_array_default_size) != 1 ||
++			    ioctl_array_default_size <= 0)
++				break;
++			ioctl32_unused_hash_value_table = xmalloc (ioctl_array_default_size);
++			unused_ioctl_entry_number = ioctl_array_default_size;
++			continue;
++		}
++		if (sscanf (line, "%lld %lld %n", &cmd, &new_cmd, &n) != 2)
++			break;
++		names = line + n;
++		new_cmd_name = strchr (names, '|');
++		handler_name = new_cmd_name ? strchr (new_cmd_name + 1, '|') : NULL;
++		if (handler_name == NULL)
++			break;
++		*new_cmd_name++ = '\0';
++		*handler_name++ = '\0';
++		/* the target compiler prints the 32 bit values sign extended */
++		insert_ht ((unsigned int) cmd, names, (unsigned int) new_cmd,
++			   new_cmd_name, handler_name);
++	}
++	if (!feof (fp) || ioctl_array_default_size == 0) {
++		fprintf (stderr, "malformed ioctl list: %s\n", line ? line : "");
++		free (line);
++		return 1;
++	}
++	free (line);
++	return 0;
++}
++
++int main(void)
++{
++	long i;
++	FILE * fpout;
++	struct func_name * p, * q;
++	struct ioctl_entry * k;
++
++	if (read_ioctl_list (stdin)) {
++		return 1;
++	}
++
+ 	if (setup_ioctl_handler_table()) {
+-		fprintf (stdout, "setup ioctl table error!\n");
++		fprintf (stderr, "setup ioctl table error!\n");
+ 		return 1;
+ 	}
+ 
+ 	fpout = fopen("./ia32_ioctl.h", "w");
+-	
++
+ 	if (!fpout) {
+-		fprintf (stdout, "Open ia32_ioctl.h ERROR!\n");
++		fprintf (stderr, "Open ia32_ioctl.h ERROR!\n");
+ 		return 1;
+ 	}
+ 
+ 	/* the include file */
+ 	fputs("#include \"ia32_ioctl_prototype.h\"\n\n", fpout);
+-	
++
+ 	p = p_func_name_list;
+ 	if (p) {
+ 		q = p;
+@@ -440,30 +499,25 @@ int main(int argc, char ** argv, char ** envp)
+ 	/* the ioctl handler table */
+ 	fputs ("\n\nstruct ioctl_entry ioctl_handler_table[] = {\n", fpout);
+ 	for (i = 0 ; i < ioctl_entry_array_length ; i++) {
+-		if ((i < IOCTL_ARRAY_DEFAULT_SIZE) && (ioctl32_unused_hash_value_table[i] == 0)) {
++		if ((i < ioctl_array_default_size) && (ioctl32_unused_hash_value_table[i] == 0)) {
+ 			/*empty entry*/
+ 			fputs ("\t{/*empty entry*/0, 0, NULL, -1}", fpout);
+ 		}
+ 		else {
+ 			k = get_ioctl_entry_by_index(i);
+ 			if (k) {
+-				long len = 
+-				snprintf (buff, sizeof (buff), "\t{/*%ld*//*%s*/%ul, /*%s*/%ul, %s, %ld}\0", 
+-						i,
+-						k->cmd_name,
+-						k->cmd,
+-						k->new_cmd_name,
+-						k->new_cmd,
+-						strcmp(k->handler_name,"ioctl")?k->handler_name:"NULL/*ioctl*/",
+-						k->next_index);
+-				if (len < 0 || len == sizeof (buff)) {
+-					fprintf (stderr, "%s: sprintf failed len=%ld\n", __FILE__, len);
+-					abort ();
+-				}
+-				fputs (buff, fpout);
++				fprintf (fpout, "\t{/*%ld*//*%s*/%ul, /*%s*/%ul, %s, %ld}",
++					 i,
++					 k->cmd_name,
++					 k->cmd,
++					 k->new_cmd_name,
++					 k->new_cmd,
++					 strcmp(k->handler_name,"ioctl")?k->handler_name:"NULL/*ioctl*/",
++					 k->next_index);
+ 			}
+ 			else {
+-				fprintf (stdout, "Not found!\n");
++				fprintf (stderr, "Not found!\n");
++				fclose (fpout);
+ 				return 1;
+ 			}
+ 		}
+@@ -476,8 +530,12 @@ int main(int argc, char ** argv, char ** envp)
+         }
+ 	fputs ("};\n\n", fpout);
+ 
+-	fclose(fpout);
+-	
++	if (fclose(fpout)) {
++		fprintf (stderr, "Write ia32_ioctl.h ERROR!\n");
++		return 1;
++	}
++
+ 	return 0;
+ }
+ 
++#endif /* IOCTL_EMIT */
+diff --git a/ia32x/Makefile b/ia32x/Makefile
+index dd9758c..06002ed 100644
+--- a/ia32x/Makefile
++++ b/ia32x/Makefile
+@@ -143,10 +143,10 @@ $(TARGET): $(OBJECTS) $(ILIBS)
+ 
+ -include Makefile.rules
+ 
+-make_btlib_offsets_h: make_btlib_offsets_h.c
+-	$(CC) $(CFLAGS) -o $@ $< $(ILIBS)
+-btlib_offsets.h: make_btlib_offsets_h
+-	$(shell ./$< > $@)  
++btlib_offsets.h: make_btlib_offsets_h.c
++	$(CC) $(CFLAGS) -S -o $@.s $<
++	sed -n 's/^[[:space:]]*->//p' $@.s > $@
++	rm -f $@.s
+ 
+ 
+ Makefile.list Makefile.rules: 
+@@ -157,7 +157,7 @@ Makefile.list Makefile.rules:
+ .PHONY: clean realclean
+ 
+ clean:
+-	-rm -rf bin.release/* bin.lite/* bin.debug/* btlib_offsets.h  make_btlib_offsets_h
++	-rm -rf bin.release/* bin.lite/* bin.debug/* btlib_offsets.h btlib_offsets.h.s
+ 
+ realclean:
+ 	@$(MAKE) --no-print-directory clean
+diff --git a/ia32x/make_btlib_offsets_h.c b/ia32x/make_btlib_offsets_h.c
+index ae459f1..83a9fc3 100644
+--- a/ia32x/make_btlib_offsets_h.c
++++ b/ia32x/make_btlib_offsets_h.c
+@@ -36,33 +36,24 @@
+ #include <ia32x_utils.h>
+ #include "btlib.h"
+ 
+-#define OFFSETOF(field,struct_type) (unsigned long)&(((struct_type*)0)->field)
++/* compiled with -S only: the values are extracted from the assembler output */
++#define DEFINE(sym, val) asm volatile ("\n->#define " #sym " %0" : : "i" (val))
++#define OFFSETOF(sym, field, struct_type) DEFINE (sym, __builtin_offsetof (struct_type, field))
+ 
+-int main (int argc UNUSED, char ** argv UNUSED, char ** envp UNUSED)
++void btlib_offsets (void);
++void btlib_offsets (void)
+ {
+-
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_AR_BSP %ld\n",
+-		OFFSETOF (sc_ar_bsp, struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_AR_RNAT %ld\n",
+-		OFFSETOF (sc_ar_rnat, struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_NAT %ld\n",
+-		OFFSETOF (sc_nat, struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_AR_LC %ld\n",
+-		OFFSETOF (sc_ar_lc, struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_BR_1 %ld\n",
+-		OFFSETOF (sc_br[1], struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_GR_4 %ld\n",
+-		OFFSETOF (sc_gr[4], struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_FR_2 %ld\n",
+-		OFFSETOF (sc_fr[2], struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_FR_3 %ld\n",
+-		OFFSETOF (sc_fr[3], struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_FR_16 %ld\n",
+-		OFFSETOF (sc_fr[16], struct sigcontext));
+-	fprintf (stdout, "#define STRCUT_SIGCONTEXT_OFFSETOF_FR_17 %ld\n",
+-		OFFSETOF (sc_fr[17], struct sigcontext));
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_AR_BSP, sc_ar_bsp, struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_AR_RNAT, sc_ar_rnat, struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_NAT, sc_nat, struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_AR_LC, sc_ar_lc, struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_BR_1, sc_br[1], struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_GR_4, sc_gr[4], struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_FR_2, sc_fr[2], struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_FR_3, sc_fr[3], struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_FR_16, sc_fr[16], struct sigcontext);
++	OFFSETOF (STRCUT_SIGCONTEXT_OFFSETOF_FR_17, sc_fr[17], struct sigcontext);
+ 
+ 	/* this is not offset, but it is needed in the asm file nevertheless */
+-	fprintf (stdout, "#define PTEMU_SIG0 %d\n", PTEMU_SIG0);
+-	return 0;
++	DEFINE (PTEMU_SIG0, PTEMU_SIG0);
+ }
+diff --git a/loader/Makefile b/loader/Makefile
+index bc0635e..4f987f2 100644
+--- a/loader/Makefile
++++ b/loader/Makefile
+@@ -81,7 +81,7 @@ WARNS:=-Wall -Wcast-align \
+         -Wshadow -Waggregate-return \
+         -Wmissing-declarations -Wmissing-prototypes \
+         -Wsign-compare  # -Wconversion 
+-INCDIR:=-I. -I$(UTILSDIR) -I$(UTILSDIR)/include -I/usr/include
++INCDIR:=-I. -I$(UTILSDIR) -I$(UTILSDIR)/include -I=/usr/include
+ CFLAGS:= -DBUILD_NO="\"$(BUILD_NO)\"" -nostdinc -ffixed-r13 $(WARNS) $(INCDIR)
+ ifeq ($(MODE), debug)
+   CFLAGS+=-DDEBUG -g
