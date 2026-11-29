@@ -1,0 +1,902 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/perf/0000.patch.ia64
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+Restore ia64 support to perf, ported from the kernel IA-64 revert tree
+(package/kernel/linux/0000.patch.ia64) to perf 7.1 string based arch lookup.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+diff -urNp a/tools/arch/ia64/include/asm/barrier.h b/tools/arch/ia64/include/asm/barrier.h
+--- a/tools/arch/ia64/include/asm/barrier.h
++++ b/tools/arch/ia64/include/asm/barrier.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copied from the kernel sources to tools/:
++ *
++ * Memory barrier definitions.  This is based on information published
++ * in the Processor Abstraction Layer and the System Abstraction Layer
++ * manual.
++ *
++ * Copyright (C) 1998-2003 Hewlett-Packard Co
++ *	David Mosberger-Tang <davidm@hpl.hp.com>
++ * Copyright (C) 1999 Asit Mallick <asit.k.mallick@intel.com>
++ * Copyright (C) 1999 Don Dugger <don.dugger@intel.com>
++ */
++#ifndef _TOOLS_LINUX_ASM_IA64_BARRIER_H
++#define _TOOLS_LINUX_ASM_IA64_BARRIER_H
++
++#include <linux/compiler.h>
++#include <uapi/asm/gcc_intrin.h>
++
++/*
++ * Macros to force memory ordering.  In these descriptions, "previous"
++ * and "subsequent" refer to program order; "visible" means that all
++ * architecturally visible effects of a memory access have occurred
++ * (at a minimum, this means the memory has been read or written).
++ *
++ *   wmb():	Guarantees that all preceding stores to memory-
++ *		like regions are visible before any subsequent
++ *		stores and that all following stores will be
++ *		visible only after all previous stores.
++ *   rmb():	Like wmb(), but for reads.
++ *   mb():	wmb()/rmb() combo, i.e., all previous memory
++ *		accesses are visible before all subsequent
++ *		accesses and vice versa.  This is also known as
++ *		a "fence."
++ *
++ * Note: "mb()" and its variants cannot be used as a fence to order
++ * accesses to memory mapped I/O registers.  For that, mf.a needs to
++ * be used.  However, we don't want to always use mf.a because (a)
++ * it's (presumably) much slower than mf and (b) mf.a is supported for
++ * sequential memory pages only.
++ */
++
++#define mb()		ia64_mf()
++#define rmb()		mb()
++#define wmb()		mb()
++
++#define smp_store_release(p, v)			\
++do {						\
++	barrier();				\
++	WRITE_ONCE(*p, v);			\
++} while (0)
++
++#define smp_load_acquire(p)			\
++({						\
++	typeof(*p) ___p1 = READ_ONCE(*p);	\
++	barrier();				\
++	___p1;					\
++})
++
++#endif /* _TOOLS_LINUX_ASM_IA64_BARRIER_H */
+diff -urNp a/tools/arch/ia64/include/uapi/asm/bitsperlong.h b/tools/arch/ia64/include/uapi/asm/bitsperlong.h
+--- a/tools/arch/ia64/include/uapi/asm/bitsperlong.h
++++ b/tools/arch/ia64/include/uapi/asm/bitsperlong.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef __ASM_IA64_BITSPERLONG_H
++#define __ASM_IA64_BITSPERLONG_H
++
++#define __BITS_PER_LONG 64
++
++#include <asm-generic/bitsperlong.h>
++
++#endif /* __ASM_IA64_BITSPERLONG_H */
+diff -urNp a/tools/arch/ia64/include/uapi/asm/gcc_intrin.h b/tools/arch/ia64/include/uapi/asm/gcc_intrin.h
+--- a/tools/arch/ia64/include/uapi/asm/gcc_intrin.h
++++ b/tools/arch/ia64/include/uapi/asm/gcc_intrin.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _ASM_IA64_GCC_INTRIN_H
++#define _ASM_IA64_GCC_INTRIN_H
++
++#define ia64_mf()	asm volatile ("mf" ::: "memory")
++
++#endif /* _ASM_IA64_GCC_INTRIN_H */
+diff -urNp a/tools/arch/ia64/include/uapi/asm/mman.h b/tools/arch/ia64/include/uapi/asm/mman.h
+--- a/tools/arch/ia64/include/uapi/asm/mman.h
++++ b/tools/arch/ia64/include/uapi/asm/mman.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef TOOLS_ARCH_IA64_UAPI_ASM_MMAN_FIX_H
++#define TOOLS_ARCH_IA64_UAPI_ASM_MMAN_FIX_H
++#include <uapi/asm-generic/mman.h>
++/* MAP_32BIT is undefined on ia64, fix it for perf */
++#define MAP_32BIT	0
++#endif
+diff -urNp a/tools/perf/arch/common.c b/tools/perf/arch/common.c
+--- a/tools/perf/arch/common.c
++++ b/tools/perf/arch/common.c
+@@ -34,6 +34,16 @@ static const char *const arm64_triplets[
+ 	NULL
+ };
+ 
++static const char *const ia64_triplets[] = {
++	"ia64-linux-gnu-",
++	"ia64-unknown-linux-gnu-",
++	"ia64-epic-linux-gnu-",
++	"ia64-t2-linux-gnu-",
++	"ia64-slackware-linux-",
++	"ia64-linux-",
++	NULL
++};
++
+ static const char *const powerpc_triplets[] = {
+ 	"powerpc-unknown-linux-gnu-",
+ 	"powerpc-linux-gnu-",
+@@ -176,6 +186,8 @@ static int perf_env__lookup_binutils_pat
+ 		path_list = arm_triplets;
+ 	else if (!strcmp(arch, "arm64"))
+ 		path_list = arm64_triplets;
++	else if (!strcmp(arch, "ia64"))
++		path_list = ia64_triplets;
+ 	else if (!strcmp(arch, "powerpc"))
+ 		path_list = powerpc_triplets;
+ 	else if (!strcmp(arch, "riscv32"))
+@@ -237,5 +249,7 @@ int perf_env__lookup_objdump(struct perf
+  */
+ bool perf_env__single_address_space(struct perf_env *env)
+ {
+-	return strcmp(perf_env__arch(env), "sparc");
++	const char *arch = perf_env__arch(env);
++
++	return strcmp(arch, "sparc") && strcmp(arch, "ia64");
+ }
+diff -urNp a/tools/perf/arch/ia64/entry/syscalls/syscall.tbl b/tools/perf/arch/ia64/entry/syscalls/syscall.tbl
+--- a/tools/perf/arch/ia64/entry/syscalls/syscall.tbl
++++ b/tools/perf/arch/ia64/entry/syscalls/syscall.tbl
+@@ -0,0 +1,394 @@
++# SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
++#
++# Linux system call numbers and entry vectors for ia64
++#
++# The format is:
++# <number> <abi> <name> <entry point>
++#
++# Add 1024 to <number> will get the actual system call number
++#
++# The <abi> is always "common" for this file
++#
++0	common	ni_syscall			sys_ni_syscall
++1	common	exit				sys_exit
++2	common	read				sys_read
++3	common	write				sys_write
++4	common	open				sys_open
++5	common	close				sys_close
++6	common	creat				sys_creat
++7	common	link				sys_link
++8	common	unlink				sys_unlink
++9	common	execve				ia64_execve
++10	common	chdir				sys_chdir
++11	common	fchdir				sys_fchdir
++12	common	utimes				sys_utimes
++13	common	mknod				sys_mknod
++14	common	chmod				sys_chmod
++15	common	chown				sys_chown
++16	common	lseek				sys_lseek
++17	common	getpid				sys_getpid
++18	common	getppid				sys_getppid
++19	common	mount				sys_mount
++20	common	umount2				sys_umount
++21	common	setuid				sys_setuid
++22	common	getuid				sys_getuid
++23	common	geteuid				sys_geteuid
++24	common	ptrace				sys_ptrace
++25	common	access				sys_access
++26	common	sync				sys_sync
++27	common	fsync				sys_fsync
++28	common	fdatasync			sys_fdatasync
++29	common	kill				sys_kill
++30	common	rename				sys_rename
++31	common	mkdir				sys_mkdir
++32	common	rmdir				sys_rmdir
++33	common	dup				sys_dup
++34	common	pipe				sys_ia64_pipe
++35	common	times				sys_times
++36	common	brk				ia64_brk
++37	common	setgid				sys_setgid
++38	common	getgid				sys_getgid
++39	common	getegid				sys_getegid
++40	common	acct				sys_acct
++41	common	ioctl				sys_ioctl
++42	common	fcntl				sys_fcntl
++43	common	umask				sys_umask
++44	common	chroot				sys_chroot
++45	common	ustat				sys_ustat
++46	common	dup2				sys_dup2
++47	common	setreuid			sys_setreuid
++48	common	setregid			sys_setregid
++49	common	getresuid			sys_getresuid
++50	common	setresuid			sys_setresuid
++51	common	getresgid			sys_getresgid
++52	common	setresgid			sys_setresgid
++53	common	getgroups			sys_getgroups
++54	common	setgroups			sys_setgroups
++55	common	getpgid				sys_getpgid
++56	common	setpgid				sys_setpgid
++57	common	setsid				sys_setsid
++58	common	getsid				sys_getsid
++59	common	sethostname			sys_sethostname
++60	common	setrlimit			sys_setrlimit
++61	common	getrlimit			sys_getrlimit
++62	common	getrusage			sys_getrusage
++63	common	gettimeofday			sys_gettimeofday
++64	common	settimeofday			sys_settimeofday
++65	common	select				sys_select
++66	common	poll				sys_poll
++67	common	symlink				sys_symlink
++68	common	readlink			sys_readlink
++69	common	uselib				sys_uselib
++70	common	swapon				sys_swapon
++71	common	swapoff				sys_swapoff
++72	common	reboot				sys_reboot
++73	common	truncate			sys_truncate
++74	common	ftruncate			sys_ftruncate
++75	common	fchmod				sys_fchmod
++76	common	fchown				sys_fchown
++77	common	getpriority			ia64_getpriority
++78	common	setpriority			sys_setpriority
++79	common	statfs				sys_statfs
++80	common	fstatfs				sys_fstatfs
++81	common	gettid				sys_gettid
++82	common	semget				sys_semget
++83	common	semop				sys_semop
++84	common	semctl				sys_semctl
++85	common	msgget				sys_msgget
++86	common	msgsnd				sys_msgsnd
++87	common	msgrcv				sys_msgrcv
++88	common	msgctl				sys_msgctl
++89	common	shmget				sys_shmget
++90	common	shmat				sys_shmat
++91	common	shmdt				sys_shmdt
++92	common	shmctl				sys_shmctl
++93	common	syslog				sys_syslog
++94	common	setitimer			sys_setitimer
++95	common	getitimer			sys_getitimer
++# 1120 was old_stat
++# 1121 was old_lstat
++# 1122 was old_fstat
++99	common	vhangup				sys_vhangup
++100	common	lchown				sys_lchown
++101	common	remap_file_pages		sys_remap_file_pages
++102	common	wait4				sys_wait4
++103	common	sysinfo				sys_sysinfo
++104	common	clone				sys_clone
++105	common	setdomainname			sys_setdomainname
++106	common	uname				sys_newuname
++107	common	adjtimex			sys_adjtimex
++# 1132 was create_module
++109	common	init_module			sys_init_module
++110	common	delete_module			sys_delete_module
++# 1135 was get_kernel_syms
++# 1136 was query_module
++113	common	quotactl			sys_quotactl
++114	common	bdflush				sys_ni_syscall
++115	common	sysfs				sys_sysfs
++116	common	personality			sys_personality
++117	common	afs_syscall			sys_ni_syscall
++118	common	setfsuid			sys_setfsuid
++119	common	setfsgid			sys_setfsgid
++120	common	getdents			sys_getdents
++121	common	flock				sys_flock
++122	common	readv				sys_readv
++123	common	writev				sys_writev
++124	common	pread64				sys_pread64
++125	common	pwrite64			sys_pwrite64
++126	common	_sysctl				sys_ni_syscall
++127	common	mmap				sys_mmap
++128	common	munmap				sys_munmap
++129	common	mlock				sys_mlock
++130	common	mlockall			sys_mlockall
++131	common	mprotect			sys_mprotect
++132	common	mremap				ia64_mremap
++133	common	msync				sys_msync
++134	common	munlock				sys_munlock
++135	common	munlockall			sys_munlockall
++136	common	sched_getparam			sys_sched_getparam
++137	common	sched_setparam			sys_sched_setparam
++138	common	sched_getscheduler		sys_sched_getscheduler
++139	common	sched_setscheduler		sys_sched_setscheduler
++140	common	sched_yield			sys_sched_yield
++141	common	sched_get_priority_max		sys_sched_get_priority_max
++142	common	sched_get_priority_min		sys_sched_get_priority_min
++143	common	sched_rr_get_interval		sys_sched_rr_get_interval
++144	common	nanosleep			sys_nanosleep
++145	common	nfsservctl			sys_ni_syscall
++146	common	prctl				sys_prctl
++147	common	old_getpagesize			sys_getpagesize
++148	common	mmap2				sys_mmap2
++149	common	pciconfig_read			sys_pciconfig_read
++150	common	pciconfig_write			sys_pciconfig_write
++151	common	perfmonctl			sys_ni_syscall
++152	common	sigaltstack			sys_sigaltstack
++153	common	rt_sigaction			sys_rt_sigaction
++154	common	rt_sigpending			sys_rt_sigpending
++155	common	rt_sigprocmask			sys_rt_sigprocmask
++156	common	rt_sigqueueinfo			sys_rt_sigqueueinfo
++157	common	rt_sigreturn			sys_rt_sigreturn
++158	common	rt_sigsuspend			sys_rt_sigsuspend
++159	common	rt_sigtimedwait			sys_rt_sigtimedwait
++160	common	getcwd				sys_getcwd
++161	common	capget				sys_capget
++162	common	capset				sys_capset
++163	common	sendfile			sys_sendfile64
++164	common	getpmsg				sys_ni_syscall
++165	common	putpmsg				sys_ni_syscall
++166	common	socket				sys_socket
++167	common	bind				sys_bind
++168	common	connect				sys_connect
++169	common	listen				sys_listen
++170	common	accept				sys_accept
++171	common	getsockname			sys_getsockname
++172	common	getpeername			sys_getpeername
++173	common	socketpair			sys_socketpair
++174	common	send				sys_send
++175	common	sendto				sys_sendto
++176	common	recv				sys_recv
++177	common	recvfrom			sys_recvfrom
++178	common	shutdown			sys_shutdown
++179	common	setsockopt			sys_setsockopt
++180	common	getsockopt			sys_getsockopt
++181	common	sendmsg				sys_sendmsg
++182	common	recvmsg				sys_recvmsg
++183	common	pivot_root			sys_pivot_root
++184	common	mincore				sys_mincore
++185	common	madvise				sys_madvise
++186	common	stat				sys_newstat
++187	common	lstat				sys_newlstat
++188	common	fstat				sys_newfstat
++189	common	clone2				sys_clone2
++190	common	getdents64			sys_getdents64
++191	common	getunwind			sys_getunwind
++192	common	readahead			sys_readahead
++193	common	setxattr			sys_setxattr
++194	common	lsetxattr			sys_lsetxattr
++195	common	fsetxattr			sys_fsetxattr
++196	common	getxattr			sys_getxattr
++197	common	lgetxattr			sys_lgetxattr
++198	common	fgetxattr			sys_fgetxattr
++199	common	listxattr			sys_listxattr
++200	common	llistxattr			sys_llistxattr
++201	common	flistxattr			sys_flistxattr
++202	common	removexattr			sys_removexattr
++203	common	lremovexattr			sys_lremovexattr
++204	common	fremovexattr			sys_fremovexattr
++205	common	tkill				sys_tkill
++206	common	futex				sys_futex
++207	common	sched_setaffinity		sys_sched_setaffinity
++208	common	sched_getaffinity		sys_sched_getaffinity
++209	common	set_tid_address			sys_set_tid_address
++210	common	fadvise64			sys_fadvise64_64
++211	common	tgkill				sys_tgkill
++212	common	exit_group			sys_exit_group
++213	common	lookup_dcookie			sys_ni_syscall
++214	common	io_setup			sys_io_setup
++215	common	io_destroy			sys_io_destroy
++216	common	io_getevents			sys_io_getevents
++217	common	io_submit			sys_io_submit
++218	common	io_cancel			sys_io_cancel
++219	common	epoll_create			sys_epoll_create
++220	common	epoll_ctl			sys_epoll_ctl
++221	common	epoll_wait			sys_epoll_wait
++222	common	restart_syscall			sys_restart_syscall
++223	common	semtimedop			sys_semtimedop
++224	common	timer_create			sys_timer_create
++225	common	timer_settime			sys_timer_settime
++226	common	timer_gettime			sys_timer_gettime
++227	common	timer_getoverrun		sys_timer_getoverrun
++228	common	timer_delete			sys_timer_delete
++229	common	clock_settime			sys_clock_settime
++230	common	clock_gettime			sys_clock_gettime
++231	common	clock_getres			ia64_clock_getres
++232	common	clock_nanosleep			sys_clock_nanosleep
++233	common	fstatfs64			sys_fstatfs64
++234	common	statfs64			sys_statfs64
++235	common	mbind				sys_mbind
++236	common	get_mempolicy			sys_get_mempolicy
++237	common	set_mempolicy			sys_set_mempolicy
++238	common	mq_open				sys_mq_open
++239	common	mq_unlink			sys_mq_unlink
++240	common	mq_timedsend			sys_mq_timedsend
++241	common	mq_timedreceive			sys_mq_timedreceive
++242	common	mq_notify			sys_mq_notify
++243	common	mq_getsetattr			sys_mq_getsetattr
++244	common	kexec_load			sys_kexec_load
++245	common	vserver				sys_ni_syscall
++246	common	waitid				sys_waitid
++247	common	add_key				sys_add_key
++248	common	request_key			sys_request_key
++249	common	keyctl				sys_keyctl
++250	common	ioprio_set			sys_ioprio_set
++251	common	ioprio_get			sys_ioprio_get
++252	common	move_pages			sys_move_pages
++253	common	inotify_init			sys_inotify_init
++254	common	inotify_add_watch		sys_inotify_add_watch
++255	common	inotify_rm_watch		sys_inotify_rm_watch
++256	common	migrate_pages			sys_migrate_pages
++257	common	openat				sys_openat
++258	common	mkdirat				sys_mkdirat
++259	common	mknodat				sys_mknodat
++260	common	fchownat			sys_fchownat
++261	common	futimesat			sys_futimesat
++262	common	newfstatat			sys_newfstatat
++263	common	unlinkat			sys_unlinkat
++264	common	renameat			sys_renameat
++265	common	linkat				sys_linkat
++266	common	symlinkat			sys_symlinkat
++267	common	readlinkat			sys_readlinkat
++268	common	fchmodat			sys_fchmodat
++269	common	faccessat			sys_faccessat
++270	common	pselect6			sys_pselect6
++271	common	ppoll				sys_ppoll
++272	common	unshare				sys_unshare
++273	common	splice				sys_splice
++274	common	set_robust_list			sys_set_robust_list
++275	common	get_robust_list			sys_get_robust_list
++276	common	sync_file_range			sys_sync_file_range
++277	common	tee				sys_tee
++278	common	vmsplice			sys_vmsplice
++279	common	fallocate			sys_fallocate
++280	common	getcpu				sys_getcpu
++281	common	epoll_pwait			sys_epoll_pwait
++282	common	utimensat			sys_utimensat
++283	common	signalfd			sys_signalfd
++284	common	timerfd				sys_ni_syscall
++285	common	eventfd				sys_eventfd
++286	common	timerfd_create			sys_timerfd_create
++287	common	timerfd_settime			sys_timerfd_settime
++288	common	timerfd_gettime			sys_timerfd_gettime
++289	common	signalfd4			sys_signalfd4
++290	common	eventfd2			sys_eventfd2
++291	common	epoll_create1			sys_epoll_create1
++292	common	dup3				sys_dup3
++293	common	pipe2				sys_pipe2
++294	common	inotify_init1			sys_inotify_init1
++295	common	preadv				sys_preadv
++296	common	pwritev				sys_pwritev
++297	common	rt_tgsigqueueinfo		sys_rt_tgsigqueueinfo
++298	common	recvmmsg			sys_recvmmsg
++299	common	fanotify_init			sys_fanotify_init
++300	common	fanotify_mark			sys_fanotify_mark
++301	common	prlimit64			sys_prlimit64
++302	common	name_to_handle_at		sys_name_to_handle_at
++303	common	open_by_handle_at		sys_open_by_handle_at
++304	common	clock_adjtime			sys_clock_adjtime
++305	common	syncfs				sys_syncfs
++306	common	setns				sys_setns
++307	common	sendmmsg			sys_sendmmsg
++308	common	process_vm_readv		sys_process_vm_readv
++309	common	process_vm_writev		sys_process_vm_writev
++310	common	accept4				sys_accept4
++311	common	finit_module			sys_finit_module
++312	common	sched_setattr			sys_sched_setattr
++313	common	sched_getattr			sys_sched_getattr
++314	common	renameat2			sys_renameat2
++315	common	getrandom			sys_getrandom
++316	common	memfd_create			sys_memfd_create
++317	common	bpf				sys_bpf
++318	common	execveat			sys_execveat
++319	common	userfaultfd			sys_userfaultfd
++320	common	membarrier			sys_membarrier
++321	common	kcmp				sys_kcmp
++322	common	mlock2				sys_mlock2
++323	common	copy_file_range			sys_copy_file_range
++324	common	preadv2				sys_preadv2
++325	common	pwritev2			sys_pwritev2
++326	common	statx				sys_statx
++327	common	io_pgetevents			sys_io_pgetevents
++328	common	perf_event_open			sys_perf_event_open
++329	common	seccomp				sys_seccomp
++330	common	pkey_mprotect			sys_pkey_mprotect
++331	common	pkey_alloc			sys_pkey_alloc
++332	common	pkey_free			sys_pkey_free
++333	common	rseq				sys_rseq
++# 334 through 423 are reserved to sync up with other architectures
++424	common	pidfd_send_signal		sys_pidfd_send_signal
++425	common	io_uring_setup			sys_io_uring_setup
++426	common	io_uring_enter			sys_io_uring_enter
++427	common	io_uring_register		sys_io_uring_register
++428	common	open_tree			sys_open_tree
++429	common	move_mount			sys_move_mount
++430	common	fsopen				sys_fsopen
++431	common	fsconfig			sys_fsconfig
++432	common	fsmount				sys_fsmount
++433	common	fspick				sys_fspick
++434	common	pidfd_open			sys_pidfd_open
++# 435 reserved for clone3
++436	common	close_range			sys_close_range
++437	common	openat2				sys_openat2
++438	common	pidfd_getfd			sys_pidfd_getfd
++439	common	faccessat2			sys_faccessat2
++440	common	process_madvise			sys_process_madvise
++441	common	epoll_pwait2			sys_epoll_pwait2
++442	common	mount_setattr			sys_mount_setattr
++443	common	quotactl_fd			sys_quotactl_fd
++444	common	landlock_create_ruleset		sys_landlock_create_ruleset
++445	common	landlock_add_rule		sys_landlock_add_rule
++446	common	landlock_restrict_self		sys_landlock_restrict_self
++# 447 reserved for memfd_secret
++448	common	process_mrelease		sys_process_mrelease
++449	common  futex_waitv                     sys_futex_waitv
++450	common	set_mempolicy_home_node		sys_set_mempolicy_home_node
++451	common	cachestat			sys_cachestat
++452	common	fchmodat2			sys_fchmodat2
++453	common	map_shadow_stack		sys_map_shadow_stack
++454	common	futex_wake			sys_futex_wake
++455	common	futex_wait			sys_futex_wait
++456	common	futex_requeue			sys_futex_requeue
++457	common	statmount			sys_statmount
++458	common	listmount			sys_listmount
++459	common	lsm_get_self_attr		sys_lsm_get_self_attr
++460	common	lsm_set_self_attr		sys_lsm_set_self_attr
++461	common	lsm_list_modules		sys_lsm_list_modules
++462	common	mseal				sys_mseal
++463	common	setxattrat			sys_setxattrat
++464	common	getxattrat			sys_getxattrat
++465	common	listxattrat			sys_listxattrat
++466	common	removexattrat			sys_removexattrat
++467	common	open_tree_attr			sys_open_tree_attr
++468	common	file_getattr			sys_file_getattr
++469	common	file_setattr			sys_file_setattr
++470	common	listns				sys_listns
++471	common	rseq_slice_yield		sys_rseq_slice_yield
+diff -urNp a/tools/perf/check-headers.sh b/tools/perf/check-headers.sh
+--- a/tools/perf/check-headers.sh
++++ b/tools/perf/check-headers.sh
+@@ -200,6 +200,7 @@ check_2 tools/perf/arch/x86/entry/syscal
+ check_2 tools/perf/arch/powerpc/entry/syscalls/syscall.tbl arch/powerpc/kernel/syscalls/syscall.tbl
+ check_2 tools/perf/arch/s390/entry/syscalls/syscall.tbl arch/s390/kernel/syscalls/syscall.tbl
+ check_2 tools/perf/arch/mips/entry/syscalls/syscall_n64.tbl arch/mips/kernel/syscalls/syscall_n64.tbl
++check_2 tools/perf/arch/ia64/entry/syscalls/syscall.tbl arch/ia64/kernel/syscalls/syscall.tbl
+ check_2 tools/perf/arch/arm/entry/syscalls/syscall.tbl arch/arm/tools/syscall.tbl
+ check_2 tools/perf/arch/sh/entry/syscalls/syscall.tbl arch/sh/kernel/syscalls/syscall.tbl
+ check_2 tools/perf/arch/sparc/entry/syscalls/syscall.tbl arch/sparc/kernel/syscalls/syscall.tbl
+diff -urNp a/tools/perf/tests/vmlinux-kallsyms.c b/tools/perf/tests/vmlinux-kallsyms.c
+--- a/tools/perf/tests/vmlinux-kallsyms.c
++++ b/tools/perf/tests/vmlinux-kallsyms.c
+@@ -26,7 +26,9 @@ static bool is_ignored_symbol(const char
+ 		 * when --all-symbols is specified so exclude them to get a
+ 		 * stable symbol list.
+ 		 */
++		"kallsyms_addresses",
+ 		"kallsyms_offsets",
++		"kallsyms_relative_base",
+ 		"kallsyms_num_syms",
+ 		"kallsyms_names",
+ 		"kallsyms_markers",
+diff -urNp a/tools/perf/trace/beauty/syscalltbl.sh b/tools/perf/trace/beauty/syscalltbl.sh
+--- a/tools/perf/trace/beauty/syscalltbl.sh
++++ b/tools/perf/trace/beauty/syscalltbl.sh
+@@ -109,6 +109,12 @@ build_tables "$tools_dir/perf/arch/mips/
+ cat >> "$outfile" <<EOF
+ #endif // defined(ALL_SYSCALLTBL) || defined(__mips__)
+ 
++#if defined(ALL_SYSCALLTBL) || defined(__ia64__)
++EOF
++build_tables "$tools_dir/perf/arch/ia64/entry/syscalls/syscall.tbl" "$outfile" common,64 EM_IA_64
++cat >> "$outfile" <<EOF
++#endif // defined(ALL_SYSCALLTBL) || defined(__ia64__)
++
+ #if defined(ALL_SYSCALLTBL) || defined(__hppa__)
+ #if __BITS_PER_LONG != 64
+ EOF
+@@ -218,6 +224,12 @@ build_outer_table EM_MIPS "$outfile"
+ cat >> "$outfile" <<EOF
+ #endif // defined(ALL_SYSCALLTBL) || defined(__mips__)
+ 
++#if defined(ALL_SYSCALLTBL) || defined(__ia64__)
++EOF
++build_outer_table EM_IA_64 "$outfile"
++cat >> "$outfile" <<EOF
++#endif // defined(ALL_SYSCALLTBL) || defined(__ia64__)
++
+ #if defined(ALL_SYSCALLTBL) || defined(__hppa__)
+ EOF
+ build_outer_table EM_PARISC "$outfile"
+diff -urNp a/tools/perf/util/annotate-arch/Build b/tools/perf/util/annotate-arch/Build
+--- a/tools/perf/util/annotate-arch/Build
++++ b/tools/perf/util/annotate-arch/Build
+@@ -2,6 +2,7 @@ perf-util-y += annotate-arc.o
+ perf-util-y += annotate-arm.o
+ perf-util-y += annotate-arm64.o
+ perf-util-y += annotate-csky.o
++perf-util-y += annotate-ia64.o
+ perf-util-y += annotate-loongarch.o
+ perf-util-y += annotate-mips.o
+ perf-util-y += annotate-x86.o
+diff -urNp a/tools/perf/util/annotate-arch/annotate-ia64.c b/tools/perf/util/annotate-arch/annotate-ia64.c
+--- a/tools/perf/util/annotate-arch/annotate-ia64.c
++++ b/tools/perf/util/annotate-arch/annotate-ia64.c
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <ctype.h>
++#include <stdbool.h>
++#include <string.h>
++#include <linux/compiler.h>
++#include <linux/zalloc.h>
++#include "../disasm.h"
++
++/*
++ * ia64 instructions are issued in 128-bit bundles of three slots.  objdump
++ * gives every slot its own address (bundle + 0/6/12), so the offsets perf
++ * computes from the disassembly are fine.  Sampled IPs, however, are always
++ * bundle addresses -- the slot number lives in the ri field of cr.ipsr, which
++ * perf does not record -- so all of a bundle's samples are attributed to its
++ * slot 0 line.
++ */
++
++/*
++ * Mnemonics are dotted and carry completers, e.g. "br.call.sptk.many" or
++ * "nop.m".  Match on the dot-delimited stem instead of the whole name.
++ */
++static bool ia64_ins__is(const char *name, const char *stem)
++{
++	size_t len = strlen(stem);
++
++	return !strncmp(name, stem, len) && (name[len] == '\0' || name[len] == '.');
++}
++
++/* A branch register operand, i.e. an indirect target: "b0", "b7;;", ... */
++static bool ia64_is_branch_reg(const char *s)
++{
++	if (s[0] != 'b' || !isdigit(s[1]))
++		return false;
++
++	s += 2;
++	while (isdigit(*s))
++		s++;
++
++	return *s == '\0' || *s == ';' || isspace(*s);
++}
++
++/*
++ * Calls name the branch register that receives the return address:
++ *
++ *	br.call.sptk.many b0=a0000001007f0040 <__fsnotify_parent>;;
++ *	br.call.sptk.many b0=b7;;
++ *
++ * Skip the "bN=" part, otherwise call__parse() reads "b0=..." as the address
++ * 0xb0.  ops->raw points into dl->al.line and is not separately owned, so
++ * advancing it is safe and the full text is still displayed.
++ */
++static int ia64_call__parse(const struct arch *arch, struct ins_operands *ops,
++			    struct map_symbol *ms, struct disasm_line *dl)
++{
++	char *s = ops->raw;
++
++	if (s[0] == 'b' && isdigit(s[1])) {
++		s = strchr(s, '=');
++		if (s == NULL)
++			return -1;
++		s++;
++	}
++
++	/* Indirect call: no target we can resolve, but still a call. */
++	if (ia64_is_branch_reg(s)) {
++		ops->target.addr = 0;
++		return 0;
++	}
++
++	ops->raw = s;
++	return call__parse(arch, ops, ms, dl);
++}
++
++static const struct ins_ops ia64_call_ops = {
++	.parse	   = ia64_call__parse,
++	.scnprintf = call__scnprintf,
++	.is_call   = true,
++};
++
++/* "br.cond.sptk.many b6" -- indirect, leave it as a plain instruction. */
++static int ia64_jump__parse(const struct arch *arch, struct ins_operands *ops,
++			    struct map_symbol *ms, struct disasm_line *dl)
++{
++	if (ia64_is_branch_reg(ops->raw))
++		return -1;
++
++	return jump__parse(arch, ops, ms, dl);
++}
++
++static const struct ins_ops ia64_jump_ops = {
++	.free	   = jump__delete,
++	.parse	   = ia64_jump__parse,
++	.scnprintf = jump__scnprintf,
++	.is_jump   = true,
++};
++
++static const struct ins_ops *ia64__associate_ins_ops(struct arch *arch,
++						     const char *name)
++{
++	const struct ins_ops *ops = NULL;
++
++	/* catch function call */
++	if (ia64_ins__is(name, "br.call") || ia64_ins__is(name, "brl.call"))
++		ops = &ia64_call_ops;
++	/* catch function return */
++	else if (ia64_ins__is(name, "br.ret"))
++		ops = &ret_ops;
++	/*
++	 * catch all kind of jumps: br.cond, br.few, br.many, br.sptk,
++	 * br.spnt, br.dptk, br.dpnt, the counted and modulo-scheduled loop
++	 * branches br.cloop/br.ctop/br.cexit/br.wtop/br.wexit, br.ia, brl.cond
++	 * and the speculation checks chk.s/chk.a, which branch to recovery code.
++	 */
++	else if (ia64_ins__is(name, "br") || ia64_ins__is(name, "brl") ||
++		 ia64_ins__is(name, "chk"))
++		ops = &ia64_jump_ops;
++	/* nop.m, nop.i, nop.b, nop.f, nop.x */
++	else if (ia64_ins__is(name, "nop"))
++		ops = &nop_ops;
++
++	if (ops)
++		arch__associate_ins_ops(arch, name, ops);
++	return ops;
++}
++
++const struct arch *arch__new_ia64(const struct e_machine_and_e_flags *id,
++				  const char *cpuid __maybe_unused)
++{
++	struct arch *arch = zalloc(sizeof(*arch));
++
++	if (!arch)
++		return NULL;
++
++	arch->name = "ia64";
++	arch->id = *id;
++	arch->objdump.comment_char = '/';	/* ia64 comments start with "//" */
++	arch->associate_instruction_ops = ia64__associate_ins_ops;
++	return arch;
++}
+diff -urNp a/tools/perf/util/disasm.c b/tools/perf/util/disasm.c
+--- a/tools/perf/util/disasm.c
++++ b/tools/perf/util/disasm.c
+@@ -144,6 +144,7 @@ const struct arch *arch__find(uint16_t e
+ 		[EM_ARM]	= arch__new_arm,
+ 		[EM_AARCH64]	= arch__new_arm64,
+ 		[EM_CSKY]	= arch__new_csky,
++		[EM_IA_64]	= arch__new_ia64,
+ 		[EM_LOONGARCH]	= arch__new_loongarch,
+ 		[EM_MIPS]	= arch__new_mips,
+ 		[EM_PPC64]	= arch__new_powerpc,
+@@ -203,6 +204,11 @@ bool arch__is_powerpc(const struct arch
+ 	return arch->id.e_machine == EM_PPC || arch->id.e_machine == EM_PPC64;
+ }
+ 
++bool arch__is_ia64(const struct arch *arch)
++{
++	return arch->id.e_machine == EM_IA_64;
++}
++
+ static void ins_ops__delete(struct ins_operands *ops)
+ {
+ 	if (ops == NULL)
+@@ -236,7 +242,7 @@ bool ins__is_fused(const struct arch *ar
+ 	return arch->ins_is_fused(arch, ins1, ins2);
+ }
+ 
+-static int call__parse(const struct arch *arch, struct ins_operands *ops, struct map_symbol *ms,
++int call__parse(const struct arch *arch, struct ins_operands *ops, struct map_symbol *ms,
+ 		struct disasm_line *dl __maybe_unused)
+ {
+ 	char *endptr, *tok, *name;
+@@ -335,7 +341,7 @@ static inline const char *validate_comma
+ 	return c;
+ }
+ 
+-static int jump__parse(const struct arch *arch, struct ins_operands *ops, struct map_symbol *ms,
++int jump__parse(const struct arch *arch, struct ins_operands *ops, struct map_symbol *ms,
+ 		struct disasm_line *dl __maybe_unused)
+ {
+ 	struct map *map = ms->map;
+@@ -857,6 +863,54 @@ out:
+ }
+ 
+ /*
++ * ia64 objdump emits one line per bundle slot.  The slot 0 line carries the
++ * bundle template and any line may carry a qualifying predicate:
++ *
++ *   a0000001006fb480:	[MMI]       alloc r41=ar.pfs,18,11,0
++ *   a0000001006fb4fc:	      (p06) br.cond.dpnt.few a0000001006fbc40 <vfs_read+0x7c0>;;
++ *   a0000001006fb500:	[BBB] (p09) br.cond.dpnt.few a0000001006fb7a0 <vfs_read+0x320>
++ *
++ * Skip both prefixes so that the mnemonic is found where the generic parser
++ * expects it.  Only the pointer moves: dl->al.line still holds the complete
++ * original text and is what gets displayed.
++ */
++static int disasm_line__parse_ia64(char *line, const char **namep, char **rawp)
++{
++	char *name = skip_spaces(line), *end;
++	size_t len;
++
++	/* Bundle template: "[MMI]", "[MLX]", "[BBB]", ... */
++	if (name[0] == '[') {
++		end = strchr(name, ']');
++		if (end == NULL)
++			return -1;
++		name = skip_spaces(end + 1);
++	}
++
++	/* Qualifying predicate: "(p06)". */
++	if (name[0] == '(') {
++		end = strchr(name, ')');
++		if (end == NULL)
++			return -1;
++		name = skip_spaces(end + 1);
++	}
++
++	/* Nothing but prefixes? Parse the line as-is rather than dropping it. */
++	if (name[0] == '\0')
++		name = skip_spaces(line);
++
++	if (disasm_line__parse(name, namep, rawp) < 0)
++		return -1;
++
++	/* A stop bit may be glued to an operand-less mnemonic: "br.ret...;;". */
++	len = strlen(*namep);
++	if (len > 2 && !strcmp(*namep + len - 2, ";;"))
++		((char *)*namep)[len - 2] = '\0';
++
++	return 0;
++}
++
++/*
+  * Parses the result captured from symbol__disassemble_*
+  * Example, line read from DSO file in powerpc:
+  * line:    38 01 81 e8
+@@ -958,6 +1012,10 @@ struct disasm_line *disasm_line__new(str
+ 		if (arch__is_powerpc(args->arch)) {
+ 			if (disasm_line__parse_powerpc(dl, args) < 0)
+ 				goto out_free_line;
++		} else if (arch__is_ia64(args->arch)) {
++			if (disasm_line__parse_ia64(dl->al.line, &dl->ins.name,
++						    &dl->ops.raw) < 0)
++				goto out_free_line;
+ 		} else if (disasm_line__parse(dl->al.line, &dl->ins.name, &dl->ops.raw) < 0)
+ 			goto out_free_line;
+ 
+diff -urNp a/tools/perf/util/disasm.h b/tools/perf/util/disasm.h
+--- a/tools/perf/util/disasm.h
++++ b/tools/perf/util/disasm.h
+@@ -111,6 +111,7 @@ struct annotate_args {
+ const struct arch *arch__find(uint16_t e_machine, uint32_t e_flags, const char *cpuid);
+ bool arch__is_x86(const struct arch *arch);
+ bool arch__is_powerpc(const struct arch *arch);
++bool arch__is_ia64(const struct arch *arch);
+ 
+ extern const struct ins_ops call_ops;
+ extern const struct ins_ops dec_ops;
+@@ -126,6 +127,7 @@ const struct arch *arch__new_arc(const s
+ const struct arch *arch__new_arm(const struct e_machine_and_e_flags *id, const char *cpuid);
+ const struct arch *arch__new_arm64(const struct e_machine_and_e_flags *id, const char *cpuid);
+ const struct arch *arch__new_csky(const struct e_machine_and_e_flags *id, const char *cpuid);
++const struct arch *arch__new_ia64(const struct e_machine_and_e_flags *id, const char *cpuid);
+ const struct arch *arch__new_loongarch(const struct e_machine_and_e_flags *id, const char *cpuid);
+ const struct arch *arch__new_mips(const struct e_machine_and_e_flags *id, const char *cpuid);
+ const struct arch *arch__new_powerpc(const struct e_machine_and_e_flags *id, const char *cpuid);
+@@ -154,6 +156,10 @@ int ins__raw_scnprintf(const struct ins
+ 			   struct ins_operands *ops, int max_ins_name);
+ int ins__scnprintf(const struct ins *ins, char *bf, size_t size,
+ 		   struct ins_operands *ops, int max_ins_name);
++int call__parse(const struct arch *arch, struct ins_operands *ops,
++		struct map_symbol *ms, struct disasm_line *dl);
++int jump__parse(const struct arch *arch, struct ins_operands *ops,
++		struct map_symbol *ms, struct disasm_line *dl);
+ int call__scnprintf(const struct ins *ins, char *bf, size_t size,
+ 		    struct ins_operands *ops, int max_ins_name);
+ int jump__scnprintf(const struct ins *ins, char *bf, size_t size,
+diff -urNp a/tools/perf/util/include/dwarf-regs.h b/tools/perf/util/include/dwarf-regs.h
+--- a/tools/perf/util/include/dwarf-regs.h
++++ b/tools/perf/util/include/dwarf-regs.h
+@@ -52,6 +52,8 @@
+   #define EM_HOST EM_CRIS
+ #elif defined(__hppa__) // HP PA-RISC
+   #define EM_HOST EM_PARISC
++#elif defined(__ia64__)
++  #define EM_HOST EM_IA_64
+ #elif defined(__loongarch__)
+   #define EM_HOST EM_LOONGARCH
+ #elif defined(__mips__)
