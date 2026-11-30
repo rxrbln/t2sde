@@ -1,0 +1,1707 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/dosbox/dynrec-ia64.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+dynrec: IA-64 (Itanium) backend
+
+Every instruction goes into its own bundle with a stop (MII, MLX, MIB), so
+code runs in program order and every branch target and patch site is a
+bundle. gen_run_code allocates a register stack frame: the code pointer in
+in0, the saved ar.pfs and b0, the cpu_regs/Segs/core_dynrec bases, FC_ADDR
+and TEMP_REG_DRC as locals preserved across calls, the parameters in its
+outputs r48-r53, the return value in r8. C functions are called through
+their descriptors with a four bundle stanza (movl entry and gp, mov b6,
+br.call), the same size for any function so the flags invalidation can
+replace it. Conditions are compared with cmp4 into p6/p7 for a predicated
+IP-relative branch, patched in the B slot (+-16MB). The code cache is
+flushed with fc, sync.i, srlz.i.
+
+The shared code gets the run code as a function descriptor
+(DRC_FUNCTION_DESCRIPTORS, gen_runcode_descriptor) and 64 protected
+register slots; configure detects ia64* (64KB PAGESIZE, no unaligned
+accesses).
+
+All encodings match GNU as 2.47 for the same instructions in the same
+bundles. CPUTEST, BITTEST, FPUTEST and MEMTEST unchanged and the Doom
+timedemo runs under qemu-ia64 user mode with the T2 ia64 sysroot.
+
+Further changes:
+
+- dynrec/ia64: instructions packed into bundles
+- dynrec/ia64: inline memory accesses through the TLB, slow paths at the block end
+- dynrec/ia64: inline push and pop
+- dynrec/ia64: branch conditions, carry and flag-setting operations inline
+- dynrec/ia64: block links patched to branches, computed target table
+- dynrec/ia64: SHLD/SHRD dword and two operand IMUL without flags inline
+- dynrec/ia64: FPU stack, loads/stores, arithmetic and FILD inline
+- dynrec/ia64: instruction groups across bundle boundaries
+- dynrec/ia64: load unaligned guest code immediates bytewise
+- dynrec/ia64: FCOM, FCHS, FABS, FSQRT, FIST and FRNDINT inline
+- dynrec/ia64: FDIV and FDIVR inline
+- dynrec/ia64: prefer MMI/MFI templates, IMUL with pmpyshr2.u
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+--- a/src/cpu/core_dynrec/risc_ia64.h
++++ b/src/cpu/core_dynrec/risc_ia64.h
+@@ -0,0 +1,1658 @@
++/*
++ *  Copyright (C) 2026 René Rebe <rene@exactco.de>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License along
++ *  with this program; if not, write to the Free Software Foundation, Inc.,
++ *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
++ */
++
++// IA-64 (Itanium) backend. Every instruction goes into its own bundle with a
++// stop, so code runs in program order and every branch target and patch site
++// is a bundle. Generated code runs in the register stack frame set up by
++// gen_run_code: the bases and FC_ADDR are stacked locals preserved across
++// calls, parameters are its output registers. C functions are called through
++// their descriptors (entry and gp), read when the call is generated.
++
++#include <sys/mman.h>
++#include <unistd.h>
++#include "vga.h"
++#if C_FPU
++#include "fpu.h"
++extern FPU_rec fpu;
++#endif
++
++// debugging
++#define __ASSERT(x,...) \
++	{ if(!(x)) { fprintf(stderr, "ASSERT:" __VA_ARGS__); abort(); } }
++
++// try to use non-flags generating functions if possible
++#define DRC_FLAGS_INVALIDATION
++
++// type with the same size as a pointer
++#define DRC_PTR_SIZE_IM Bit64u
++
++// calling convention modifier
++#define DRC_FC /* nothing */
++#define DRC_CALL_CONV /* nothing */
++
++#define DRC_USE_REGS_ADDR
++#define DRC_USE_SEGS_ADDR
++
++// inline accesses to memory with a direct host pointer in the TLB, the slow
++// paths at the end of the block (at most DRC_MEM_SLOW_SIZE bytes each)
++#if defined(USE_FULL_TLB)
++#define DRC_USE_INLINE_MEMORY
++#define DRC_USE_INLINE_STACK
++#define DRC_USE_MEM_OOL
++#define DRC_MEM_SLOW_SIZE 384
++#endif
++// inline evaluation of branch conditions and of the carry from the lazy flags,
++// conditional block exits branch on the compare
++#define DRC_USE_INLINE_FLAGS
++#define DRC_USE_INLINE_CARRY
++#define DRC_USE_BRANCH_COND
++// flag-setting operations inline in the call stanza, the simple functions
++// replacing them as code
++#define DRC_USE_INLINE_FLAGS_OPS
++#define DRC_FLAGS_INVALIDATION_DCODE
++// direct continuation at the last target of computed control transfers
++#define DRC_USE_INDIRECT_LINK
++// FPU stack, loads/stores and arithmetic on fpu.regs inline, FILD conversion
++#if C_FPU
++#define DRC_USE_INLINE_FPU
++#define DRC_USE_INLINE_FPU_ARITH
++#define DRC_USE_INLINE_FPU_FILD
++// FCOM/FUCOM/FTST, FCHS/FABS/FSQRT, FIST and FRNDINT inline
++#define DRC_USE_INLINE_FPU_MISC
++#endif
++
++// register mapping: r1 gp, r8 return value, r12 sp, r13 tp, r14-r17 scratch;
++// gen_run_code allocates in0 (r32), 15 locals (r33-r47) and 8 outputs (r48-r55)
++typedef Bit8u HostReg;
++enum {
++	HOST_R0=0, HOST_GP=1, HOST_R8=8, HOST_R12=12,
++	HOST_R14=14, HOST_R15, HOST_R16, HOST_R17, HOST_R18,
++	HOST_IN0=32,	// code to run, passed to gen_run_code
++	HOST_PFS,		// saved ar.pfs
++	HOST_RP,		// saved b0
++	HOST_L3,		// points to cpu_regs
++	HOST_L4,		// points to Segs
++	HOST_L5,		// points to core_dynrec
++	HOST_L6,		// FC_ADDR
++	HOST_L7,		// TEMP_REG_DRC
++	HOST_L8,		// points to paging.tlb.read
++	HOST_L9,		// points to paging.tlb.write
++	HOST_L10,		// points to lflags.var1
++	HOST_L11,		// points to lflags.var2
++	HOST_L12,		// points to lflags.res
++	HOST_L13,		// points to lflags.type
++	HOST_L14,		// points to fpu.regs
++	HOST_L15,		// points to fpu.tags
++	HOST_OUT0=48, HOST_OUT1, HOST_OUT2, HOST_OUT3, HOST_OUT4, HOST_OUT5
++};
++
++// scratch registers of the backend
++#define HOST_T0 HOST_R14	// address calculation
++#define HOST_T1 HOST_R15	// constants, call target
++#define HOST_T2 HOST_R16	// values
++
++static const HostReg RegParams[] = {
++	HOST_OUT0, HOST_OUT1, HOST_OUT2, HOST_OUT3, HOST_OUT4, HOST_OUT5
++};
++
++// register that holds function return values
++#define FC_RETOP HOST_R8
++
++// register used for address calculations, preserved across function calls
++#define FC_ADDR HOST_L6
++
++// register that points to Segs[]
++#define FC_SEGS_ADDR HOST_L4
++// register that points to cpu_regs[]
++#define FC_REGS_ADDR HOST_L3
++#define DYNREC_REG HOST_L5
++#define TLBR_REG HOST_L8
++#define TLBW_REG HOST_L9
++
++// register that holds the first parameter
++#define FC_OP1 RegParams[0]
++
++// register that holds the second parameter
++#define FC_OP2 RegParams[1]
++
++// special register that holds the third parameter for _R3 calls (byte accessible)
++#define FC_OP3 RegParams[2]
++
++// register that holds byte-accessible temporary values
++#define FC_TMP_BA1 FC_OP2
++
++// register that holds byte-accessible temporary values
++#define FC_TMP_BA2 FC_OP1
++
++// temporary register for LEA
++#define TEMP_REG_DRC HOST_L7
++
++// register stack frame of gen_run_code: inputs, locals, outputs
++#define RUN_INS 1
++#define RUN_LOCALS 15
++#define RUN_OUTS 8
++
++// instruction slots are 41 bits: qp in bits 0-5, major opcode in bits 37-40
++#define IA64_OP(op)        ((Bit64u)(op) << 37)
++#define IA64_R1(r)         ((Bit64u)(r) << 6)
++#define IA64_R2(r)         ((Bit64u)(r) << 13)
++#define IA64_R3(r)         ((Bit64u)(r) << 20)
++
++// A1: r1 = r2 op r3
++#define IA64_A1(x4,x2b,r1,r2,r3) (IA64_OP(8)|((Bit64u)(x4)<<29)|((Bit64u)(x2b)<<27)|IA64_R3(r3)|IA64_R2(r2)|IA64_R1(r1))
++#define IA64_ADD(r1,r2,r3)   IA64_A1(0,0,r1,r2,r3)
++#define IA64_SUB(r1,r2,r3)   IA64_A1(1,1,r1,r2,r3)
++#define IA64_AND(r1,r2,r3)   IA64_A1(3,0,r1,r2,r3)
++#define IA64_OR(r1,r2,r3)    IA64_A1(3,2,r1,r2,r3)
++#define IA64_XOR(r1,r2,r3)   IA64_A1(3,3,r1,r2,r3)
++// A2: r1 = (r2 << count) + r3, count 1-4
++#define IA64_SHLADD(r1,r2,count,r3) (IA64_OP(8)|((Bit64u)4<<29)|((Bit64u)((count)-1)<<27)|IA64_R3(r3)|IA64_R2(r2)|IA64_R1(r1))
++// A3: r1 = imm8 op r3
++#define IA64_A3(x4,x2b,r1,imm,r3) (IA64_OP(8)|((Bit64u)(((imm)>>7)&1)<<36)|((Bit64u)(x4)<<29)|((Bit64u)(x2b)<<27)|IA64_R3(r3)|((Bit64u)((imm)&0x7f)<<13)|IA64_R1(r1))
++#define IA64_AND_IMM(r1,imm,r3) IA64_A3(0xb,0,r1,imm,r3)
++// A4: r1 = imm14 + r3
++#define IA64_ADDS(r1,imm,r3) (IA64_OP(8)|((Bit64u)(((imm)>>13)&1)<<36)|((Bit64u)2<<34)|((Bit64u)(((imm)>>7)&0x3f)<<27)|IA64_R3(r3)|((Bit64u)((imm)&0x7f)<<13)|IA64_R1(r1))
++// A5: r1 = imm22 + r3 (r0-r3)
++#define IA64_ADDL(r1,imm,r3) (IA64_OP(9)|((Bit64u)(((imm)>>21)&1)<<36)|((Bit64u)(((imm)>>7)&0x1ff)<<27)|((Bit64u)(((imm)>>16)&0x1f)<<22)|((Bit64u)(r3)<<20)|((Bit64u)((imm)&0x7f)<<13)|IA64_R1(r1))
++#define IA64_MOV(r1,r3)      IA64_ADDS(r1,0,r3)
++// A6: p1 = r2 rel r3, p2 = !p1; op 0xc lt, 0xd ltu, 0xe eq; x2 0 64bit, 1 32bit
++#define IA64_CMP(op,x2,p1,p2,r2,r3) (IA64_OP(op)|((Bit64u)(x2)<<34)|((Bit64u)(p2)<<27)|IA64_R3(r3)|IA64_R2(r2)|((Bit64u)(p1)<<6))
++#define IA64_CMP4_EQ(p1,p2,r2,r3) IA64_CMP(0xe,1,p1,p2,r2,r3)
++#define IA64_CMP4_LT(p1,p2,r2,r3) IA64_CMP(0xc,1,p1,p2,r2,r3)
++#define IA64_CMP_EQ(p1,p2,r2,r3)  IA64_CMP(0xe,0,p1,p2,r2,r3)
++#define IA64_CMP_LTU(p1,p2,r2,r3) IA64_CMP(0xd,0,p1,p2,r2,r3)
++#define IA64_CMP4_LTU(p1,p2,r2,r3) IA64_CMP(0xd,1,p1,p2,r2,r3)
++// I7/I5: r1 = value shifted by count: shl, shr.u, shr
++#define IA64_SHL(r1,val,cnt) (IA64_OP(7)|((Bit64u)0x248<<27)|IA64_R3(cnt)|IA64_R2(val)|IA64_R1(r1))
++#define IA64_SHRU(r1,val,cnt) (IA64_OP(7)|((Bit64u)0x240<<27)|IA64_R3(val)|IA64_R2(cnt)|IA64_R1(r1))
++#define IA64_SHR(r1,val,cnt) (IA64_OP(7)|((Bit64u)0x244<<27)|IA64_R3(val)|IA64_R2(cnt)|IA64_R1(r1))
++#define IA64_SXT4(r1,r3)     IA64_I29(0x16,r1,r3)
++// A3: r1 = imm8 - r3
++#define IA64_SUB_IMM(r1,imm,r3) IA64_A3(9,1,r1,imm,r3)
++// M18/M19: f1 = significand r2, r1 = significand f2; F2: f1 = low 64bit of f3*f4
++#define IA64_SETF_SIG(f1,r2) ((Bit64u)0x0c708000000|IA64_R2(r2)|IA64_R1(f1))
++#define IA64_GETF_SIG(r1,f2) ((Bit64u)0x08708000000|IA64_R2(f2)|IA64_R1(r1))
++// M6/M9: f1 = double at r3, double f2 to r3; M18/M19 single bits from/to r
++#define IA64_LDFD(f1,r3)     ((Bit64u)0x0c0c0000000|IA64_R3(r3)|IA64_R1(f1))
++#define IA64_STFD(f2,r3)     ((Bit64u)0x0ccc0000000|IA64_R3(r3)|IA64_R2(f2))
++#define IA64_SETF_S(f1,r2)   ((Bit64u)0x0c788000000|IA64_R2(r2)|IA64_R1(f1))
++#define IA64_GETF_S(r1,f2)   ((Bit64u)0x08788000000|IA64_R2(f2)|IA64_R1(r1))
++// F1 with status field 0: f1 = a + b, a - b, a * b rounded to double, f3 to single
++#define IA64_FADD_D(f1,a,b)  ((Bit64u)0x12000000000|((Bit64u)1<<27)|IA64_R3(a)|IA64_R2(b)|IA64_R1(f1))
++#define IA64_FSUB_D(f1,a,b)  ((Bit64u)0x16000000000|((Bit64u)1<<27)|IA64_R3(a)|IA64_R2(b)|IA64_R1(f1))
++#define IA64_FMPY_D(f1,a,b)  ((Bit64u)0x12000000000|((Bit64u)(b)<<27)|IA64_R3(a)|IA64_R1(f1))
++#define IA64_FNORM_S(f1,f3)  ((Bit64u)0x11000000000|((Bit64u)1<<27)|IA64_R3(f3)|IA64_R1(f1))
++// F11: f1 = the significand of f2 as signed integer converted
++#define IA64_FCVT_XF(f1,f2)  ((Bit64u)0x000e0000000|IA64_R2(f2)|IA64_R1(f1))
++// F1: f1 = f3 * f4 + f2 (fnma: f2 - f3 * f4) in status field sf; base selects
++// fma (register precision), fma.d, fnma
++#define IA64_FMA_BASE        0x10000000000ULL
++#define IA64_FMA_D_BASE      0x12000000000ULL
++#define IA64_FNMA_BASE       0x18000000000ULL
++#define IA64_FMAX(base,sf,f1,f3,f4,f2) ((Bit64u)(base)|((Bit64u)(sf)<<34)|((Bit64u)(f4)<<27)|IA64_R3(f3)|IA64_R2(f2)|IA64_R1(f1))
++// F6: f1 = reciprocal approximation of f2 / f3, p2 set for the iteration
++#define IA64_FRCPA(f1,p2,f2,f3) ((Bit64u)0x00200000000|((Bit64u)(p2)<<27)|IA64_R3(f3)|IA64_R2(f2)|IA64_R1(f1))
++// F6: f1 = reciprocal square root approximation of f3, p2 set for the iteration
++#define IA64_FRSQRTA(f1,p2,f3) ((Bit64u)0x01200000000|((Bit64u)(p2)<<27)|IA64_R3(f3)|IA64_R1(f1))
++// M18: f1 = exponent and sign r2, significand 1.0
++#define IA64_SETF_EXP(f1,r2) ((Bit64u)0x0c748000000|IA64_R2(r2)|IA64_R1(f1))
++// F9: f1 = sign of f2 (inverted: ns) with exponent and significand of f3
++#define IA64_FMERGE_S(f1,f2,f3)  ((Bit64u)0x00080000000|IA64_R3(f3)|IA64_R2(f2)|IA64_R1(f1))
++#define IA64_FMERGE_NS(f1,f2,f3) ((Bit64u)0x00088000000|IA64_R3(f3)|IA64_R2(f2)|IA64_R1(f1))
++// F4: p1 = f2 rel f3 (unc: false if unordered), p2 = complement
++#define IA64_FCMP_LT_UNC(p1,p2,f2,f3) ((Bit64u)0x09000001000|((Bit64u)(p2)<<27)|IA64_R3(f3)|IA64_R2(f2)|((Bit64u)(p1)<<6))
++#define IA64_FCMP_EQ_UNC(p1,p2,f2,f3) ((Bit64u)0x08000001000|((Bit64u)(p2)<<27)|IA64_R3(f3)|IA64_R2(f2)|((Bit64u)(p1)<<6))
++// F10: f1 = significand of f2 as integer in the rounding mode of status field 0
++#define IA64_FCVT_FX(f1,f2)  ((Bit64u)0x000c0000000|IA64_R2(f2)|IA64_R1(f1))
++// M29/M31: ar.fpsr = r2, r1 = ar.fpsr
++#define IA64_AR_FPSR 40
++#define IA64_MOV_TO_ARM(ar,r2) ((Bit64u)0x02150000000|IA64_R3(ar)|IA64_R2(r2))
++#define IA64_MOV_FROM_ARM(r1,ar) ((Bit64u)0x02110000000|IA64_R3(ar)|IA64_R1(r1))
++#define IA64_ANDCM(r1,r2,r3) IA64_A1(3,1,r1,r2,r3)
++// I15: r1 = r3 with bits pos..pos+len-1 from the low bits of r2
++#define IA64_DEP(r1,r2,r3,pos,len) (IA64_OP(4)|((Bit64u)(63-(pos))<<31)|((Bit64u)((len)-1)<<27)|IA64_R3(r3)|IA64_R2(r2)|IA64_R1(r1))
++// I11: r1 = bits pos..pos+len-1 of r3, zero-extended
++// I12: r1 = the low len bits of r2 at pos, zeros elsewhere
++#define IA64_DEPZ(r1,r2,pos,len) ((Bit64u)0x0a600000000|((Bit64u)((len)-1)<<27)|((Bit64u)(63-(pos))<<20)|IA64_R2(r2)|IA64_R1(r1))
++// I1: r1 = the 16bit lanes of r2 * r3, each product shifted right by count (0, 7, 15 or 16)
++#define IA64_PMPYSHR2_U(r1,r2,r3,count) ((Bit64u)0x0e210000000|((Bit64u)((count) == 16 ? 3 : (count) == 15 ? 2 : (count) == 7 ? 1 : 0)<<30)|IA64_R3(r3)|IA64_R2(r2)|IA64_R1(r1))
++#define IA64_EXTRU(r1,r3,pos,len) (IA64_OP(5)|((Bit64u)1<<34)|((Bit64u)((len)-1)<<27)|IA64_R3(r3)|((Bit64u)(pos)<<14)|IA64_R1(r1))
++// I29: zero and sign extension
++#define IA64_I29(x6,r1,r3)   (((Bit64u)(x6)<<27)|IA64_R3(r3)|IA64_R1(r1))
++#define IA64_ZXT1(r1,r3)     IA64_I29(0x10,r1,r3)
++#define IA64_ZXT2(r1,r3)     IA64_I29(0x11,r1,r3)
++#define IA64_ZXT4(r1,r3)     IA64_I29(0x12,r1,r3)
++#define IA64_SXT1(r1,r3)     IA64_I29(0x14,r1,r3)
++#define IA64_SXT2(r1,r3)     IA64_I29(0x15,r1,r3)
++// M1/M4: loads into r1 and stores of r2, address in r3
++#define IA64_LD(size,r1,r3)  (IA64_OP(4)|((Bit64u)(size)<<30)|IA64_R3(r3)|IA64_R1(r1))
++#define IA64_ST(size,r2,r3)  (IA64_OP(4)|((Bit64u)(0x30|(size))<<30)|IA64_R3(r3)|IA64_R2(r2))
++// I21/I22: mov b1 = r2 (no hint, wh 1), mov r1 = b2
++#define IA64_MOV_TO_BR(b1,r2) (((Bit64u)7<<33)|((Bit64u)1<<20)|IA64_R2(r2)|((Bit64u)(b1)<<6))
++#define IA64_MOV_FROM_BR(r1,b2) (((Bit64u)0x31<<27)|((Bit64u)(b2)<<13)|IA64_R1(r1))
++// I26/I28: mov ar3 = r2, mov r1 = ar3
++#define IA64_MOV_TO_AR(ar,r2) (((Bit64u)0x2a<<27)|IA64_R3(ar)|IA64_R2(r2))
++#define IA64_MOV_FROM_AR(r1,ar) (((Bit64u)0x32<<27)|IA64_R3(ar)|IA64_R1(r1))
++#define IA64_AR_PFS 64
++// M34: alloc r1 = ar.pfs,ins,locals,outs,0
++#define IA64_ALLOC(r1,sof,sol) (IA64_OP(1)|((Bit64u)6<<33)|((Bit64u)(sol)<<20)|((Bit64u)(sof)<<13)|IA64_R1(r1))
++// B1/B3: IP-relative branch and call, B4/B5: through a branch register
++#define IA64_BR_COND         IA64_OP(4)
++#define IA64_BR_CALL(b1)     (IA64_OP(5)|((Bit64u)(b1)<<6))
++#define IA64_BR_IND(b2)      (((Bit64u)0x20<<27)|((Bit64u)(b2)<<13))
++#define IA64_BR_RET(b2)      (((Bit64u)0x21<<27)|((Bit64u)(b2)<<13)|((Bit64u)4<<6))
++#define IA64_BR_CALL_IND(b1,b2) (IA64_OP(1)|((Bit64u)1<<32)|((Bit64u)(b2)<<13)|((Bit64u)(b1)<<6))	// .sptk
++// M28, M24: fc r3, sync.i, srlz.i
++#define IA64_FC(r3)          (IA64_OP(1)|((Bit64u)0x30<<27)|IA64_R3(r3))
++#define IA64_SYNC_I          (((Bit64u)3<<31)|((Bit64u)3<<27))
++#define IA64_SRLZ_I          (((Bit64u)3<<31)|((Bit64u)1<<27))
++// nops of the units
++#define IA64_NOP_M           ((Bit64u)1<<27)
++#define IA64_NOP_I           ((Bit64u)1<<27)
++#define IA64_NOP_B           IA64_OP(2)
++// predicate qualifier of an instruction
++#define IA64_QP(p,insn)      ((Bit64u)(insn)|(Bit64u)(p))
++
++// templates with a stop at the end (bit 0, cleared for an instruction group
++// continuing into the next bundle), some with one between slots as well
++enum { IA64_MII=0x01, IA64_MLX=0x05, IA64_MIB=0x11 };
++enum Ia64Type { IA64_T_A, IA64_T_M, IA64_T_I, IA64_T_B, IA64_T_L, IA64_T_F };
++enum { IA64_U_M, IA64_U_I, IA64_U_B, IA64_U_F };
++// in order of preference: two MII bundles need four I units and split issue,
++// ALU instructions go to M slots where they fit
++static const struct { Bit8u tmpl, unit[3]; Bit8s stop; } ia64_tmpls[] = {
++	{ 0x09, { IA64_U_M, IA64_U_M, IA64_U_I }, -1 },	// MMI;;
++	{ 0x0b, { IA64_U_M, IA64_U_M, IA64_U_I }, 0 },	// M;;MI;;
++	{ 0x0d, { IA64_U_M, IA64_U_F, IA64_U_I }, -1 },	// MFI;;
++	{ 0x0f, { IA64_U_M, IA64_U_M, IA64_U_F }, -1 },	// MMF;;
++	{ 0x01, { IA64_U_M, IA64_U_I, IA64_U_I }, -1 },	// MII;;
++	{ 0x03, { IA64_U_M, IA64_U_I, IA64_U_I }, 1 },	// MI;;I;;
++	{ 0x19, { IA64_U_M, IA64_U_M, IA64_U_B }, -1 },	// MMB;;
++	{ 0x11, { IA64_U_M, IA64_U_I, IA64_U_B }, -1 }	// MIB;;
++};
++
++// an instruction with the registers it writes and reads: general (r0 none),
++// floating-point (f0 none), predicates (p0 none), branch registers (IA64_NOBR none)
++#define IA64_NOBR 0xff
++enum { IA64_F_MEM=1, IA64_F_STORE=2, IA64_F_FIRST=4 };
++struct Ia64Insn {
++	Bit64u bits, imm41;
++	Bit8u type, gw, gr0, gr1, fw, fr0, fr1, fr2, pw0, pw1, qp, bw, br, flags;
++};
++
++static Ia64Insn ia64_insn(Bit8u type,Bit64u bits,Bit8u gw,Bit8u gr0,Bit8u gr1) {
++	Ia64Insn i;
++	i.bits = bits;
++	i.imm41 = 0;
++	i.type = type;
++	i.gw = gw;
++	i.gr0 = gr0;
++	i.gr1 = gr1;
++	i.fw = i.fr0 = i.fr1 = i.fr2 = 0;
++	i.pw0 = i.pw1 = i.qp = 0;
++	i.bw = i.br = IA64_NOBR;
++	i.flags = 0;
++	return i;
++}
++
++// a later instruction depending on an earlier one of the same instruction
++// group needs a stop between them; predicates and branch registers may be
++// written for a branch of the same group. Memory dependencies are ordered by
++// the hardware, a load is still kept apart from an earlier store.
++static bool ia64_conflict(const Ia64Insn & e,const Ia64Insn & l) {
++	if (e.gw && (e.gw == l.gw || e.gw == l.gr0 || e.gw == l.gr1)) return true;
++	if (e.fw && (e.fw == l.fw || e.fw == l.fr0 || e.fw == l.fr1 || e.fw == l.fr2)) return true;
++	if (e.pw0 && (l.pw0 == e.pw0 || l.pw0 == e.pw1 || l.pw1 == e.pw0 || l.pw1 == e.pw1)) return true;
++	if (e.pw0 && l.qp && (l.qp == e.pw0 || l.qp == e.pw1) && l.type != IA64_T_B) return true;
++	if (e.bw != IA64_NOBR && (l.bw == e.bw || (l.br == e.bw && l.type != IA64_T_B))) return true;
++	return (e.flags & IA64_F_STORE) && (l.flags & IA64_F_MEM) && !(l.flags & IA64_F_STORE);
++}
++
++static void ia64_bundle_at(Bit8u* pos,Bit32u tmpl,Bit64u s0,Bit64u s1,Bit64u s2) {
++	Bit64u lo = (Bit64u)tmpl | (s0 << 5) | (s1 << 46);
++	Bit64u hi = (s1 >> 18) | (s2 << 23);
++	memcpy(pos, &lo, 8);
++	memcpy(pos + 8, &hi, 8);
++}
++
++// movl r1 = imm64 (X2) in its own bundle
++static void ia64_movl_at(Bit8u* pos,HostReg r1,Bit64u imm) {
++	Bit64u x = IA64_OP(6) | ((imm >> 63) << 36) | (((imm >> 7) & 0x1ff) << 27) |
++		(((imm >> 16) & 0x1f) << 22) | (((imm >> 21) & 1) << 21) | ((imm & 0x7f) << 13) | IA64_R1(r1);
++	ia64_bundle_at(pos, IA64_MLX, IA64_NOP_M, (imm >> 22) & 0x1ffffffffffULL, x);
++}
++
++// the instructions q[pos..pos+k-1] into one bundle in order, false if no
++// template fits; *group is the queue index the current instruction group
++// starts at, it continues into the next bundle unless that next instruction
++// depends on it or the queue ends (the bundle then ends with a stop)
++static bool ia64_pack(const Ia64Insn* q,Bitu qn,Bitu pos,Bitu k,Bitu* group) {
++	static const Bit64u nop[4] = { IA64_NOP_M, IA64_NOP_I, IA64_NOP_B, IA64_NOP_I };
++	const Ia64Insn* in = &q[pos];
++	bool movl = false;
++	for (Bitu i = 0; i < k; i++) if (in[i].type == IA64_T_L) movl = true;
++	for (Bitu t = 0; t < sizeof(ia64_tmpls)/sizeof(ia64_tmpls[0]) + 1; t++) {
++		bool mlx = t == sizeof(ia64_tmpls)/sizeof(ia64_tmpls[0]);
++		if (mlx != movl) continue;
++		// the slots of the k instructions, increasing; MLX has the movl in slots 1-2
++		for (Bitu mask = 0; mask < 8; mask++) {
++			if ((Bitu)__builtin_popcount(mask) != k) continue;
++			Bitu slot[3], n = 0;
++			for (Bitu sl = 0; sl < 3; sl++) if (mask & (1 << sl)) slot[n++] = sl;
++			bool ok = true;
++			Bitu g = *group;
++			for (Bitu i = 0; i < k && ok; i++) {
++				if (mlx) ok = in[i].type == IA64_T_L ? slot[i] == 1 && i == k - 1 :
++					slot[i] == 0 && (in[i].type == IA64_T_M || in[i].type == IA64_T_A);
++				else {
++					Bit8u u = ia64_tmpls[t].unit[slot[i]];
++					switch (in[i].type) {
++						case IA64_T_A: ok = u == IA64_U_M || u == IA64_U_I; break;
++						case IA64_T_M: ok = u == IA64_U_M; break;
++						case IA64_T_I: ok = u == IA64_U_I; break;
++						case IA64_T_F: ok = u == IA64_U_F; break;
++						default: ok = u == IA64_U_B && slot[i] == 2; break;
++					}
++					if (ok && i && ia64_tmpls[t].stop >= (Bit8s)slot[i-1] && ia64_tmpls[t].stop < (Bit8s)slot[i]) g = pos + i;
++				}
++				if (!ok) break;
++				if ((in[i].flags & IA64_F_FIRST) && g != pos + i) ok = false;
++				for (Bitu j = g; j < pos + i && ok; j++) if (ia64_conflict(q[j], in[i])) ok = false;
++			}
++			if (!ok) continue;
++			// a stop at the end when the next instruction depends on the group
++			Bitu next = pos + k;
++			bool stop = next >= qn || (q[next].flags & IA64_F_FIRST);
++			for (Bitu j = g; j < next && !stop; j++) if (ia64_conflict(q[j], q[next])) stop = true;
++			*group = stop ? next : g;
++			if (mlx) {
++				const Ia64Insn* l = &in[k - 1];
++				ia64_bundle_at(cache.pos, IA64_MLX & ~1 | stop, k == 2 ? in[0].bits : IA64_NOP_M, l->imm41, l->bits);
++			} else {
++				Bit64u sl[3];
++				for (Bitu j = 0; j < 3; j++) sl[j] = nop[ia64_tmpls[t].unit[j]];
++				for (Bitu i = 0; i < k; i++) sl[slot[i]] = in[i].bits;
++				ia64_bundle_at(cache.pos, (ia64_tmpls[t].tmpl & ~1) | stop, sl[0], sl[1], sl[2]);
++			}
++			cache.pos += 16;
++			return true;
++		}
++	}
++	return false;
++}
++
++// instructions are collected while a backend function emits them and packed
++// into bundles when the outermost one returns: the shared code sees all of
++// its code in place and takes positions at bundle boundaries only
++#define IA64_QUEUE 16
++static Ia64Insn ia64_q[IA64_QUEUE];
++static Bitu ia64_qn = 0, ia64_depth = 0;
++
++static void ia64_flush(void) {
++	Bitu group = 0;
++	for (Bitu pos = 0; pos < ia64_qn;) {
++		Bitu k = ia64_qn - pos < 3 ? ia64_qn - pos : 3;
++		while (!ia64_pack(ia64_q, ia64_qn, pos, k, &group)) k--;
++		pos += k;
++	}
++	ia64_qn = 0;
++}
++
++struct Ia64Seq {
++	Ia64Seq() { ia64_depth++; }
++	~Ia64Seq() { if (!--ia64_depth) ia64_flush(); }
++};
++#define IA64_SEQ Ia64Seq ia64_seq_guard
++
++static void ia64_emit(const Ia64Insn & i) {
++	__ASSERT(ia64_depth, "ia64: instruction emitted outside of a sequence\n");
++	if (ia64_qn == IA64_QUEUE) ia64_flush();
++	ia64_q[ia64_qn++] = i;
++}
++
++// emitters by instruction type with the registers written and read
++static void ia64_a(Bit64u bits,Bit8u w,Bit8u r0,Bit8u r1) { ia64_emit(ia64_insn(IA64_T_A, bits, w, r0, r1)); }
++static void ia64_i(Bit64u bits,Bit8u w,Bit8u r0) { ia64_emit(ia64_insn(IA64_T_I, bits, w, r0, 0)); }
++static void ia64_i2(Bit64u bits,Bit8u w,Bit8u r0,Bit8u r1) { ia64_emit(ia64_insn(IA64_T_I, bits, w, r0, r1)); }
++
++static void ia64_ld(Bitu size,HostReg r1,HostReg r3) {
++	Ia64Insn i = ia64_insn(IA64_T_M, IA64_LD(size, r1, r3), r1, r3, 0);
++	i.flags = IA64_F_MEM;
++	ia64_emit(i);
++}
++
++static void ia64_st(Bitu size,HostReg r2,HostReg r3) {
++	Ia64Insn i = ia64_insn(IA64_T_M, IA64_ST(size, r2, r3), 0, r2, r3);
++	i.flags = IA64_F_MEM | IA64_F_STORE;
++	ia64_emit(i);
++}
++
++static void ia64_cmp(Bit64u bits,Bit8u p1,Bit8u p2,HostReg r2,HostReg r3) {
++	Ia64Insn i = ia64_insn(IA64_T_A, bits, 0, r2, r3);
++	i.pw0 = p1;
++	i.pw1 = p2;
++	ia64_emit(i);
++}
++
++static void ia64_mov_to_br(Bit8u b,HostReg r) {
++	Ia64Insn i = ia64_insn(IA64_T_I, IA64_MOV_TO_BR(b, r), 0, r, 0);
++	i.bw = b;
++	ia64_emit(i);
++}
++
++static void ia64_br(Bit64u bits,Bit8u qp,Bit8u br) {
++	Ia64Insn i = ia64_insn(IA64_T_B, IA64_QP(qp, bits), 0, 0, 0);
++	i.qp = qp;
++	i.br = br;
++	ia64_emit(i);
++}
++
++static void ia64_movl(HostReg r1,Bit64u imm) {
++	Ia64Insn i = ia64_insn(IA64_T_L, IA64_OP(6) | ((imm >> 63) << 36) | (((imm >> 7) & 0x1ff) << 27) |
++		(((imm >> 16) & 0x1f) << 22) | (((imm >> 21) & 1) << 21) | ((imm & 0x7f) << 13) | IA64_R1(r1), r1, 0, 0);
++	i.imm41 = (imm >> 22) & 0x1ffffffffffULL;
++	ia64_emit(i);
++}
++
++// floating-point register transfers and arithmetic
++static void ia64_f(Bit8u type,Bit64u bits,Bit8u gw,Bit8u gr,Bit8u fw,Bit8u fr0,Bit8u fr1) {
++	Ia64Insn i = ia64_insn(type, bits, gw, gr, 0);
++	i.fw = fw;
++	i.fr0 = fr0;
++	i.fr1 = fr1;
++	ia64_emit(i);
++}
++
++static INLINE bool ia64_simm(Bit64s v,Bitu bits) {
++	return v >= -((Bit64s)1 << (bits - 1)) && v < ((Bit64s)1 << (bits - 1));
++}
++
++// move a 64bit constant into dest_reg
++static void gen_mov_imm64(HostReg dest_reg,Bit64u imm) {
++	IA64_SEQ;
++	if (ia64_simm((Bit64s)imm, 22)) ia64_a(IA64_ADDL(dest_reg, imm, HOST_R0), dest_reg, 0, 0);
++	else ia64_movl(dest_reg, imm);
++}
++
++// the address of ptr in a register: a base register or tmp
++static HostReg gen_addr(void* ptr,HostReg tmp) {
++	static const struct { HostReg reg; void* base; } bases[] = {
++		{ FC_REGS_ADDR, &cpu_regs }, { FC_SEGS_ADDR, &Segs }, { DYNREC_REG, &core_dynrec },
++		{ HOST_L10, &lflags.var1 }, { HOST_L11, &lflags.var2 }, { HOST_L12, &lflags.res }, { HOST_L13, &lflags.type },
++#if C_FPU
++		{ HOST_L14, &fpu.regs[0] }, { HOST_L15, &fpu.tags[0] }
++#endif
++	};
++	IA64_SEQ;
++	for (Bitu i = 0; i < sizeof(bases)/sizeof(bases[0]); i++) {
++		Bit64s off = (Bit8u*)ptr - (Bit8u*)bases[i].base;
++		if (!off) return bases[i].reg;
++		if (ia64_simm(off, 14)) {
++			ia64_a(IA64_ADDS(tmp, off, bases[i].reg), tmp, bases[i].reg, 0);
++			return tmp;
++		}
++	}
++	gen_mov_imm64(tmp, (Bit64u)ptr);
++	return tmp;
++}
++
++// load (size 0-3 for 1-8 bytes, zero-extended) or store at ptr
++static void gen_ld(Bitu size,HostReg reg,void* ptr) {
++	IA64_SEQ;
++	ia64_ld(size, reg, gen_addr(ptr, HOST_T0));
++}
++
++static void gen_st(Bitu size,HostReg reg,void* ptr) {
++	IA64_SEQ;
++	ia64_st(size, reg, gen_addr(ptr, HOST_T0));
++}
++
++// an unaligned little-endian value at data (immediates in the guest code)
++// loaded bytewise into dest, which must not be HOST_T0 or HOST_T1
++static void ia64_ld_bytes(HostReg dest,void* data,Bitu bytes) {
++	IA64_SEQ;
++	gen_mov_imm64(HOST_T0, (Bit64u)data);
++	ia64_ld(0, dest, HOST_T0);
++	for (Bitu i = 1; i < bytes; i++) {
++		ia64_a(IA64_ADDS(HOST_T0, 1, HOST_T0), HOST_T0, HOST_T0, 0);
++		ia64_ld(0, HOST_T1, HOST_T0);
++		ia64_i2(IA64_DEP(dest, HOST_T1, dest, i * 8, 8), dest, HOST_T1, dest);
++	}
++}
++
++// move a full register from reg_src to reg_dst
++static void gen_mov_regs(HostReg reg_dst,HostReg reg_src) {
++	IA64_SEQ;
++	if (reg_dst != reg_src) ia64_a(IA64_MOV(reg_dst, reg_src), reg_dst, reg_src, 0);
++}
++
++// move a 16bit constant value into dest_reg
++// the upper 16bit of the destination register may be destroyed
++static void gen_mov_word_to_reg_imm(HostReg dest_reg,Bit16u imm) {
++	gen_mov_imm64(dest_reg, imm);
++}
++
++// move a 32bit constant value into dest_reg
++static void gen_mov_dword_to_reg_imm(HostReg dest_reg,Bit32u imm) {
++	gen_mov_imm64(dest_reg, imm);
++}
++
++// move a 32bit (dword==true) or 16bit (dword==false) value from memory into dest_reg
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_word_to_reg(HostReg dest_reg,void* data,bool dword) {
++	if ((Bit64u)data & (dword ? 3 : 1)) ia64_ld_bytes(dest_reg, data, dword ? 4 : 2);
++	else gen_ld(dword ? 2 : 1, dest_reg, data);
++}
++
++// move an 8bit constant value into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function does not use FC_OP1/FC_OP2 as dest_reg as these
++// registers might not be directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low_imm(HostReg dest_reg,Bit8u imm) {
++	gen_mov_imm64(dest_reg, imm);
++}
++
++// move an 8bit constant value into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function can use FC_OP1/FC_OP2 as dest_reg which are
++// not directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low_imm_canuseword(HostReg dest_reg,Bit8u imm) {
++	gen_mov_imm64(dest_reg, imm);
++}
++
++// move 32bit (dword==true) or 16bit (dword==false) of a register into memory
++static void gen_mov_word_from_reg(HostReg src_reg,void* dest,bool dword) {
++	gen_st(dword ? 2 : 1, src_reg, dest);
++}
++
++// move an 8bit value from memory into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function does not use FC_OP1/FC_OP2 as dest_reg as these
++// registers might not be directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low(HostReg dest_reg,void* data) {
++	gen_ld(0, dest_reg, data);
++}
++
++// move an 8bit value from memory into dest_reg
++// the upper 24bit of the destination register can be destroyed
++// this function can use FC_OP1/FC_OP2 as dest_reg which are
++// not directly byte-accessible on some architectures
++static void gen_mov_byte_to_reg_low_canuseword(HostReg dest_reg,void* data) {
++	gen_ld(0, dest_reg, data);
++}
++
++// move the lowest 8bit of a register into memory
++static void gen_mov_byte_from_reg_low(HostReg src_reg,void* dest) {
++	gen_st(0, src_reg, dest);
++}
++
++// convert an 8bit word to a 32bit dword
++// the register is zero-extended (sign==false) or sign-extended (sign==true)
++static void gen_extend_byte(bool sign,HostReg reg) {
++	IA64_SEQ;
++	ia64_i(sign ? IA64_SXT1(reg, reg) : IA64_ZXT1(reg, reg), reg, reg);
++}
++
++// convert a 16bit word to a 32bit dword
++// the register is zero-extended (sign==false) or sign-extended (sign==true)
++static void gen_extend_word(bool sign,HostReg reg) {
++	IA64_SEQ;
++	ia64_i(sign ? IA64_SXT2(reg, reg) : IA64_ZXT2(reg, reg), reg, reg);
++}
++
++// add a 32bit value from memory to a full register
++static void gen_add(HostReg reg,void* op) {
++	IA64_SEQ;
++	if ((Bit64u)op & 3) ia64_ld_bytes(HOST_T2, op, 4);
++	else gen_ld(2, HOST_T2, op);
++	ia64_a(IA64_ADD(reg, reg, HOST_T2), reg, reg, HOST_T2);
++}
++
++static void gen_add_imm_tmp(HostReg reg,Bit32u imm,HostReg tmp) {
++	Bit64s v = (Bit32s)imm;
++	if (!v) return;
++	IA64_SEQ;
++	if (ia64_simm(v, 14)) ia64_a(IA64_ADDS(reg, v, reg), reg, reg, 0);
++	else {
++		gen_mov_imm64(tmp, (Bit64u)v);
++		ia64_a(IA64_ADD(reg, reg, tmp), reg, reg, tmp);
++	}
++}
++
++// add a 32bit constant value to a full register
++static void gen_add_imm(HostReg reg,Bit32u imm) {
++	gen_add_imm_tmp(reg, imm, HOST_T1);
++}
++
++// and a 32bit constant value with a full register
++static void gen_and_imm(HostReg reg,Bit32u imm) {
++	Bit64s v = (Bit32s)imm;
++	IA64_SEQ;
++	if (imm == 0xffffffff) ia64_i(IA64_ZXT4(reg, reg), reg, reg);
++	else if (imm == 0xffff) ia64_i(IA64_ZXT2(reg, reg), reg, reg);
++	else if (imm == 0xff) ia64_i(IA64_ZXT1(reg, reg), reg, reg);
++	else if (ia64_simm(v, 8)) ia64_a(IA64_AND_IMM(reg, v, reg), reg, reg, 0);
++	else {
++		gen_mov_imm64(HOST_T1, imm);
++		ia64_a(IA64_AND(reg, reg, HOST_T1), reg, reg, HOST_T1);
++	}
++}
++
++// move a 32bit constant value into memory
++static void gen_mov_direct_dword(void* dest,Bit32u imm) {
++	IA64_SEQ;
++	gen_mov_imm64(HOST_T2, imm);
++	gen_st(2, HOST_T2, dest);
++}
++
++// move an address into memory
++static void INLINE gen_mov_direct_ptr(void* dest,DRC_PTR_SIZE_IM imm) {
++	IA64_SEQ;
++	gen_mov_imm64(HOST_T2, imm);
++	gen_st(3, HOST_T2, dest);
++}
++
++// add a 32bit (dword==true) or 16bit (dword==false) constant value to a memory value
++static void gen_add_direct_word(void* dest,Bit32u imm,bool dword) {
++	if (!dword) imm &= 0xffff;
++	if (!imm) return;
++	IA64_SEQ;
++	HostReg a = gen_addr(dest, HOST_T0);
++	ia64_ld(dword ? 2 : 1, HOST_T2, a);
++	gen_add_imm_tmp(HOST_T2, imm, HOST_T1);
++	ia64_st(dword ? 2 : 1, HOST_T2, a);
++}
++
++// subtract a 32bit (dword==true) or 16bit (dword==false) constant value from a memory value
++static void gen_sub_direct_word(void* dest,Bit32u imm,bool dword) {
++	gen_add_direct_word(dest, -imm, dword);
++}
++
++// effective address calculation, destination is dest_reg
++// scale_reg is scaled by scale (scale_reg*(2^scale)) and
++// added to dest_reg, then the immediate value is added
++static INLINE void gen_lea(HostReg dest_reg,HostReg scale_reg,Bitu scale,Bits imm) {
++	IA64_SEQ;
++	if (scale) ia64_a(IA64_SHLADD(dest_reg, scale_reg, scale, dest_reg), dest_reg, scale_reg, dest_reg);
++	else ia64_a(IA64_ADD(dest_reg, dest_reg, scale_reg), dest_reg, dest_reg, scale_reg);
++	gen_add_imm(dest_reg, (Bit32u)imm);
++}
++
++// effective address calculation, destination is dest_reg
++// dest_reg is scaled by scale (dest_reg*(2^scale)),
++// then the immediate value is added
++static INLINE void gen_lea(HostReg dest_reg,Bitu scale,Bits imm) {
++	IA64_SEQ;
++	if (scale) ia64_a(IA64_SHLADD(dest_reg, dest_reg, scale, HOST_R0), dest_reg, dest_reg, 0);
++	gen_add_imm(dest_reg, (Bit32u)imm);
++}
++
++// the global pointer of the executable, from a descriptor of one of its functions
++static Bit64u ia64_gp(void);
++
++// the call stanza in four bundles: entry and gp of the descriptor func, b6,
++// br.call; the same size for any function, see gen_fill_function_ptr
++static void ia64_call_at(Bit8u* pos,void* func) {
++	Bit64u* desc = (Bit64u*)func;
++	ia64_movl_at(pos, HOST_T1, desc[0]);
++	ia64_movl_at(pos + 16, HOST_GP, desc[1]);
++	ia64_bundle_at(pos + 32, IA64_MII, IA64_NOP_M, IA64_MOV_TO_BR(6, HOST_T1), IA64_NOP_I);
++	ia64_bundle_at(pos + 48, IA64_MIB, IA64_NOP_M, IA64_NOP_I, IA64_BR_CALL_IND(0, 6));
++}
++
++// generate a call to a parameterless function
++static void INLINE gen_call_function_raw(void * func,bool fastcall=true) {
++	ia64_flush();
++	ia64_call_at(cache.pos, func);
++	cache.pos += 64;
++}
++
++// generate a call to a function with paramcount parameters
++// note: the parameters are loaded in the architecture specific way
++// using the gen_load_param_ functions below
++static DRC_PTR_SIZE_IM INLINE gen_call_function_setup(void * func,Bitu paramcount,bool fastcall=false) {
++	ia64_flush();
++	DRC_PTR_SIZE_IM proc_addr = (DRC_PTR_SIZE_IM)cache.pos;
++	gen_call_function_raw(func);
++	return proc_addr;
++}
++
++// load an immediate value as param'th function parameter
++static void INLINE gen_load_param_imm(Bitu imm,Bitu param) {
++	gen_mov_imm64(RegParams[param], imm);
++}
++
++// load an address as param'th function parameter
++static void INLINE gen_load_param_addr(Bitu addr,Bitu param) {
++	gen_mov_imm64(RegParams[param], addr);
++}
++
++// load a host-register as param'th function parameter
++static void INLINE gen_load_param_reg(Bitu reg,Bitu param) {
++	gen_mov_regs(RegParams[param], (HostReg)reg);
++}
++
++// load a value from memory as param'th function parameter
++static void INLINE gen_load_param_mem(Bitu mem,Bitu param) {
++	gen_mov_word_to_reg(RegParams[param], (void*)mem, true);
++}
++
++// jump to an address pointed at by ptr, offset is in imm
++static void gen_jmp_ptr(void * ptr,Bits imm=0) {
++	IA64_SEQ;
++	gen_ld(3, HOST_T2, ptr);
++	gen_add_imm_tmp(HOST_T2, (Bit32u)imm, HOST_T1);
++	ia64_ld(3, HOST_T2, HOST_T2);
++	ia64_mov_to_br(6, HOST_T2);
++	ia64_br(IA64_BR_IND(6), 0, 6);
++}
++
++// IP-relative branch in the B slot of the bundle at data to the bundle at to
++static void gen_fill_jump_to(DRC_PTR_SIZE_IM data,Bit8u* to) {
++	Bit64s disp = ((Bit64s)to - (Bit64s)data) >> 4;
++	__ASSERT(ia64_simm(disp, 21), "ia64: branch out of range %ld\n", (long)disp);
++	__ASSERT(to != cache.pos || !ia64_qn, "ia64: branch target before pending instructions\n");
++	Bit64u hi;
++	memcpy(&hi, (Bit8u*)data + 8, 8);
++	// slot 2 starts at bit 87 of the bundle, bit 23 of the upper half
++	Bit64u slot = hi >> 23;
++	slot &= ~(((Bit64u)0xfffff << 13) | ((Bit64u)1 << 36));
++	slot |= (((Bit64u)disp & 0xfffff) << 13) | ((((Bit64u)disp >> 20) & 1) << 36);
++	hi = (hi & 0x7fffff) | (slot << 23);
++	memcpy((Bit8u*)data + 8, &hi, 8);
++}
++
++static void gen_fill_jump(DRC_PTR_SIZE_IM data) {
++	gen_fill_jump_to(data, cache.pos);
++}
++
++// a branch qualified by predicate p, packed with the instructions before it;
++// the destination is set by gen_fill_jump() later. Branches are only placed
++// in slot 2, its bundle is the last one written.
++static DRC_PTR_SIZE_IM ia64_branch(Bitu p) {
++	IA64_SEQ;
++	ia64_br(IA64_BR_COND, (Bit8u)p, IA64_NOBR);
++	ia64_flush();
++	return (DRC_PTR_SIZE_IM)(cache.pos - 16);
++}
++
++// unconditional jump, the destination is set by gen_fill_jump() later
++static DRC_PTR_SIZE_IM gen_create_jump(void) {
++	return ia64_branch(0);
++}
++
++// p6 = the 32bit (dword) or 16bit value of reg is zero, p7 = it is not
++static void ia64_test_zero(HostReg reg,bool dword) {
++	if (dword) ia64_cmp(IA64_CMP4_EQ(6, 7, HOST_R0, reg), 6, 7, HOST_R0, reg);
++	else {
++		ia64_i(IA64_ZXT2(HOST_T0, reg), HOST_T0, reg);
++		ia64_cmp(IA64_CMP_EQ(6, 7, HOST_R0, HOST_T0), 6, 7, HOST_R0, HOST_T0);
++	}
++}
++
++#if defined(DRC_USE_INLINE_MEMORY)
++// the fast path of an access with a direct host pointer in the TLB; the
++// unaligned and the missing host pointer branches are stored in slow[0..1]
++static void gen_mem_fast_ool(HostReg reg_addr,HostReg reg,Bitu size,bool write,DRC_PTR_SIZE_IM* slow) {
++	IA64_SEQ;
++	Bitu ls = size == 1 ? 0 : size == 2 ? 1 : 2;
++	slow[0] = 0;
++	if (size > 1) {
++		ia64_a(IA64_AND_IMM(HOST_T2, size - 1, reg_addr), HOST_T2, reg_addr, 0);
++		ia64_cmp(IA64_CMP_EQ(6, 7, HOST_R0, HOST_T2), 6, 7, HOST_R0, HOST_T2);
++		slow[0] = ia64_branch(7);
++	}
++	HostReg tlb = write ? TLBW_REG : TLBR_REG;
++	ia64_i(IA64_EXTRU(HOST_T0, reg_addr, 12, 20), HOST_T0, reg_addr);
++	ia64_i(IA64_ZXT4(HOST_T1, reg_addr), HOST_T1, reg_addr);
++	ia64_a(IA64_SHLADD(HOST_T0, HOST_T0, 3, tlb), HOST_T0, HOST_T0, tlb);
++	ia64_ld(3, HOST_T0, HOST_T0);
++	ia64_cmp(IA64_CMP_EQ(6, 7, HOST_R0, HOST_T0), 6, 7, HOST_R0, HOST_T0);
++	slow[1] = ia64_branch(6);
++	ia64_a(IA64_ADD(HOST_T0, HOST_T0, HOST_T1), HOST_T0, HOST_T0, HOST_T1);
++	if (write) ia64_st(ls, reg, HOST_T0);
++	else ia64_ld(ls, reg, HOST_T0);
++}
++
++// unchained VGA plane write of unmodified data as direct store to
++// vga_direct.base[ofs*4], for words both offsets in the window; continues at
++// done when stored, falls through otherwise
++static void gen_mem_vga(HostReg reg_addr,HostReg reg,Bitu size,Bit8u* done) {
++	IA64_SEQ;
++	gen_mov_imm64(HOST_T0, (Bit64u)&vga_direct);
++	ia64_ld(2, HOST_T1, HOST_T0);
++	ia64_a(IA64_ADDS(HOST_T2, offsetof(VGA_DirectWrite, size), HOST_T0), HOST_T2, HOST_T0, 0);
++	ia64_ld(2, HOST_T2, HOST_T2);
++	ia64_a(IA64_SUB(HOST_T1, reg_addr, HOST_T1), HOST_T1, reg_addr, HOST_T1);
++	if (size == 2) ia64_a(IA64_ADDS(HOST_T1, 1, HOST_T1), HOST_T1, HOST_T1, 0);
++	ia64_i(IA64_ZXT4(HOST_T1, HOST_T1), HOST_T1, HOST_T1);
++	ia64_cmp(IA64_CMP_LTU(6, 7, HOST_T1, HOST_T2), 6, 7, HOST_T1, HOST_T2);
++	DRC_PTR_SIZE_IM novga = ia64_branch(7);
++	ia64_a(IA64_ADDS(HOST_T0, offsetof(VGA_DirectWrite, base), HOST_T0), HOST_T0, HOST_T0, 0);
++	ia64_ld(3, HOST_T0, HOST_T0);
++	ia64_a(IA64_SHLADD(HOST_T0, HOST_T1, 2, HOST_T0), HOST_T0, HOST_T1, HOST_T0);
++	if (size == 1) ia64_st(0, reg, HOST_T0);
++	else {
++		ia64_a(IA64_ADDS(HOST_T2, -4, HOST_T0), HOST_T2, HOST_T0, 0);
++		ia64_st(0, reg, HOST_T2);
++		ia64_i(IA64_EXTRU(HOST_T1, reg, 8, 8), HOST_T1, reg);
++		ia64_st(0, HOST_T1, HOST_T0);
++	}
++	gen_fill_jump_to(ia64_branch(0), done);
++	gen_fill_jump(novga);
++}
++
++// access memory with a direct host pointer in the TLB inline; the remaining
++// cases branch to the generic code following, returns the jump over it
++static DRC_PTR_SIZE_IM gen_mem_fast(HostReg reg_addr,HostReg reg,Bitu size,bool write) {
++	DRC_PTR_SIZE_IM slow[2];
++	gen_mem_fast_ool(reg_addr, reg, size, write, slow);
++	DRC_PTR_SIZE_IM done = gen_create_jump();
++	if (slow[0]) gen_fill_jump(slow[0]);
++	gen_fill_jump(slow[1]);
++	return done;
++}
++
++// inline push of FC_OP1 or pop into FC_RETOP, using FC_OP2 to RegParams[3],
++// r17 and r18; the generic call follows, returns the jump over it
++static DRC_PTR_SIZE_IM gen_stack_fast(Bitu size,bool push) {
++	HostReg esp = RegParams[1], mask = RegParams[2], ofs = RegParams[3];
++	HostReg new_esp = HOST_R17, addr = HOST_R18;
++	IA64_SEQ;
++	gen_ld(2, esp, &reg_esp);
++	// cpu.stack.mask is a Bitu, its lower 32bit
++	gen_ld(2, mask, &cpu.stack.mask);
++	gen_ld(2, addr, &Segs.phys[ss]);
++	// esp = (esp & ~mask) | ((esp -/+ size) & mask), the slot at the new
++	// (push) or old (pop) offset
++	ia64_a(IA64_ADDS(new_esp, push ? -(Bit64s)size : (Bit64s)size, esp), new_esp, esp, 0);
++	ia64_a(IA64_AND(new_esp, new_esp, mask), new_esp, new_esp, mask);
++	ia64_a(IA64_AND(ofs, esp, mask), ofs, esp, mask);
++	ia64_a(IA64_SUB(esp, esp, ofs), esp, esp, ofs);
++	ia64_a(IA64_OR(esp, esp, new_esp), esp, esp, new_esp);
++	ia64_a(IA64_ADD(addr, addr, push ? new_esp : ofs), addr, addr, push ? new_esp : ofs);
++	DRC_PTR_SIZE_IM slow[2];
++	gen_mem_fast_ool(addr, push ? FC_OP1 : FC_RETOP, size, push, slow);
++	gen_st(2, esp, &reg_esp);
++	DRC_PTR_SIZE_IM done = gen_create_jump();
++	if (slow[0]) gen_fill_jump(slow[0]);
++	gen_fill_jump(slow[1]);
++	return done;
++}
++#endif
++
++// short conditional jump (+-127 bytes) if register is zero
++// the destination is set by gen_fill_branch() later
++static DRC_PTR_SIZE_IM gen_create_branch_on_zero(HostReg reg,bool dword) {
++	IA64_SEQ;
++	ia64_test_zero(reg, dword);
++	return ia64_branch(6);
++}
++
++// short conditional jump (+-127 bytes) if register is nonzero
++// the destination is set by gen_fill_branch() later
++static DRC_PTR_SIZE_IM gen_create_branch_on_nonzero(HostReg reg,bool dword) {
++	IA64_SEQ;
++	ia64_test_zero(reg, dword);
++	return ia64_branch(7);
++}
++
++// calculate relative offset and fill it into the location pointed to by data
++static void gen_fill_branch(DRC_PTR_SIZE_IM data) {
++	gen_fill_jump(data);
++}
++
++// conditional jump if register is nonzero
++// for isdword==true the 32bit of the register are tested
++// for isdword==false the lowest 8bit of the register are tested
++static DRC_PTR_SIZE_IM gen_create_branch_long_nonzero(HostReg reg,bool dword) {
++	IA64_SEQ;
++	if (dword) ia64_cmp(IA64_CMP4_EQ(6, 7, HOST_R0, reg), 6, 7, HOST_R0, reg);
++	else {
++		ia64_i(IA64_ZXT1(HOST_T0, reg), HOST_T0, reg);
++		ia64_cmp(IA64_CMP_EQ(6, 7, HOST_R0, HOST_T0), 6, 7, HOST_R0, HOST_T0);
++	}
++	return ia64_branch(7);
++}
++
++// compare 32bit-register against zero and jump if value less/equal than zero
++static DRC_PTR_SIZE_IM gen_create_branch_long_leqzero(HostReg reg) {
++	IA64_SEQ;
++	// p6 = 0 < reg
++	ia64_cmp(IA64_CMP4_LT(6, 7, HOST_R0, reg), 6, 7, HOST_R0, reg);
++	return ia64_branch(7);
++}
++
++// calculate long relative offset and fill it into the location pointed to by data
++static void gen_fill_branch_long(DRC_PTR_SIZE_IM data) {
++	gen_fill_jump(data);
++}
++
++// compare the low 32bit of reg_a with reg_b into p6/p7 for cond, returns the
++// predicate that holds when cond is met
++static Bit8u ia64_condition(HostReg reg_a,HostReg reg_b,DrcCond cond) {
++	HostReg a = reg_a, b = reg_b;
++	switch (cond) {
++		case DRC_COND_GU: case DRC_COND_LEU: case DRC_COND_G: case DRC_COND_LE:
++			a = reg_b;
++			b = reg_a;
++			break;
++		case DRC_COND_NEG: case DRC_COND_POS:
++			// the sign of the 32bit difference
++			ia64_a(IA64_SUB(HOST_T0, reg_a, reg_b), HOST_T0, reg_a, reg_b);
++			a = HOST_T0;
++			b = HOST_R0;
++			break;
++		default:
++			break;
++	}
++	Bit64u bits;
++	switch (cond) {
++		case DRC_COND_E: case DRC_COND_NE: bits = IA64_CMP4_EQ(6, 7, a, b); break;
++		case DRC_COND_LU: case DRC_COND_GEU: case DRC_COND_GU: case DRC_COND_LEU: bits = IA64_CMP4_LTU(6, 7, a, b); break;
++		default: bits = IA64_CMP4_LT(6, 7, a, b); break;
++	}
++	ia64_cmp(bits, 6, 7, a, b);
++	switch (cond) {
++		case DRC_COND_NE: case DRC_COND_GEU: case DRC_COND_LEU: case DRC_COND_GE: case DRC_COND_LE: case DRC_COND_POS:
++			return 7;
++		default:
++			return 6;
++	}
++}
++
++// set dest_reg to 1 if the 32bit comparison of reg_a with reg_b meets cond, 0 otherwise
++static void gen_set_condition(HostReg dest_reg,HostReg reg_a,HostReg reg_b,DrcCond cond) {
++	IA64_SEQ;
++	Bit8u p = ia64_condition(reg_a, reg_b, cond);
++	Ia64Insn t = ia64_insn(IA64_T_A, IA64_QP(p, IA64_ADDL(dest_reg, 1, HOST_R0)), dest_reg, 0, 0);
++	t.qp = p;
++	ia64_emit(t);
++	Ia64Insn f = ia64_insn(IA64_T_A, IA64_QP(13 - p, IA64_ADDL(dest_reg, 0, HOST_R0)), dest_reg, 0, 0);
++	f.qp = 13 - p;
++	ia64_emit(f);
++}
++
++// branch taken if the 32bit comparison of reg_a with reg_b (or 0 if zero)
++// meets cond, the destination is set by gen_fill_branch() later
++static DRC_PTR_SIZE_IM gen_create_branch_on_condition(HostReg reg_a,HostReg reg_b,bool zero,DrcCond cond) {
++	IA64_SEQ;
++	return ia64_branch(ia64_condition(reg_a, zero ? HOST_R0 : reg_b, cond));
++}
++
++// the call stanza is four bundles; the flag-setting code of a stanza is
++// packed across the backend functions emitting it
++#define IA64_STANZA 64
++#define DRC_STANZA_BEGIN() (ia64_depth++)
++
++// unused bundles from p to end: a branch to end, nops
++static void ia64_pad(Bit8u* p,Bit8u* end) {
++	if (end - p >= 32) {
++		ia64_bundle_at(p, IA64_MIB, IA64_NOP_M, IA64_NOP_I, IA64_BR_COND);
++		gen_fill_jump_to((DRC_PTR_SIZE_IM)p, end);
++		p += 16;
++	}
++	for (; p < end; p += 16) ia64_bundle_at(p, IA64_MII, IA64_NOP_M, IA64_NOP_I, IA64_NOP_I);
++}
++
++// pad code started at start to a call stanza, false if it does not fit
++static bool gen_close_call_stanza(Bit8u * start) {
++	ia64_flush();
++	ia64_depth--;
++	Bit8u * end = start + IA64_STANZA;
++	if (cache.pos > end) return false;
++	ia64_pad(cache.pos, end);
++	cache.pos = end;
++	return true;
++}
++
++// jump from from over code to to, used once code became unneeded
++static void gen_fill_skip(Bit8u * from,Bit8u * to) {
++	ia64_bundle_at(from, IA64_MIB, IA64_NOP_M, IA64_NOP_I, IA64_BR_COND);
++	gen_fill_jump_to((DRC_PTR_SIZE_IM)from, to);
++}
++
++// 32bit operation dest_reg = reg_a op reg_b
++static void gen_alu_op(DrcAluOp op,HostReg dest_reg,HostReg reg_a,HostReg reg_b) {
++	static const Bit64u x[] = { IA64_ADD(0,0,0), IA64_SUB(0,0,0), IA64_AND(0,0,0), IA64_OR(0,0,0), IA64_XOR(0,0,0) };
++	IA64_SEQ;
++	ia64_a(x[op] | IA64_R3(reg_b) | IA64_R2(reg_a) | IA64_R1(dest_reg), dest_reg, reg_a, reg_b);
++}
++
++// the 32bit (or size) value of reg in tmp zero- or sign-extended to 64bit
++static HostReg ia64_extend(HostReg tmp,HostReg reg,Bitu size,bool sign) {
++	static const Bit64u zxt[] = { IA64_ZXT1(0,0), IA64_ZXT2(0,0), IA64_ZXT4(0,0) };
++	static const Bit64u sxt[] = { IA64_SXT1(0,0), IA64_SXT2(0,0), IA64_SXT4(0,0) };
++	Bitu i = size == 1 ? 0 : size == 2 ? 1 : 2;
++	ia64_i((sign ? sxt[i] : zxt[i]) | IA64_R3(reg) | IA64_R1(tmp), tmp, reg);
++	return tmp;
++}
++
++// shift of src by count (1-31) into dest
++static void gen_shift_op(DrcShiftOp op,HostReg dest_reg,HostReg src_reg,HostReg count,Bitu size) {
++	IA64_SEQ;
++	switch (op) {
++		case DRC_SHIFT_SHL:
++			ia64_i2(IA64_SHL(dest_reg, src_reg, count), dest_reg, src_reg, count);
++			break;
++		case DRC_SHIFT_SHR:
++			ia64_extend(HOST_T0, src_reg, size, false);
++			ia64_i2(IA64_SHRU(dest_reg, HOST_T0, count), dest_reg, HOST_T0, count);
++			break;
++		default:
++			ia64_extend(HOST_T0, src_reg, size, true);
++			ia64_i2(IA64_SHR(dest_reg, HOST_T0, count), dest_reg, HOST_T0, count);
++			break;
++	}
++}
++
++// only the lower 32bit of registers are used
++static void gen_canonical_dword(HostReg reg) {}
++
++// branch if count is zero, with dest = src on that path
++static DRC_PTR_SIZE_IM gen_branch_zero_keep(HostReg count,HostReg dest_reg,HostReg src_reg) {
++	IA64_SEQ;
++	gen_mov_regs(dest_reg, src_reg);
++	ia64_cmp(IA64_CMP4_EQ(6, 7, HOST_R0, count), 6, 7, HOST_R0, count);
++	return ia64_branch(6);
++}
++
++#if defined(DRC_USE_IND_TABLE)
++// jump to the block in the computed target table if its linear address
++// matches the one in reg, otherwise continue
++static void gen_ind_jump(HostReg reg) {
++	__ASSERT(!(DYN_IND_SIZE & (DYN_IND_SIZE - 1)), "ia64: DYN_IND_SIZE\n");
++	IA64_SEQ;
++	ia64_i(IA64_EXTRU(HOST_T1, reg, 0, __builtin_ctz(DYN_IND_SIZE)), HOST_T1, reg);
++	gen_ld(3, HOST_T2, &dyn_ind.ip);
++	ia64_a(IA64_SHLADD(HOST_T0, HOST_T1, 2, HOST_T2), HOST_T0, HOST_T1, HOST_T2);
++	ia64_ld(2, HOST_T0, HOST_T0);
++	ia64_cmp(IA64_CMP4_EQ(6, 7, HOST_T0, reg), 6, 7, HOST_T0, reg);
++	DRC_PTR_SIZE_IM miss = ia64_branch(7);
++	gen_ld(3, HOST_T2, &dyn_ind.code);
++	ia64_a(IA64_SHLADD(HOST_T0, HOST_T1, 3, HOST_T2), HOST_T0, HOST_T1, HOST_T2);
++	ia64_ld(3, HOST_T0, HOST_T0);
++	ia64_mov_to_br(6, HOST_T0);
++	ia64_br(IA64_BR_IND(6), 0, 6);
++	ia64_flush();
++	gen_fill_jump(miss);
++}
++#endif
++
++#if defined(DRC_USE_LINK_PATCH)
++// the first bundle of a link jump becomes a direct branch to target
++static bool gen_link_patch(Bit8u * site,Bit8u * target,Bit8u * saved) {
++	if (!ia64_simm(((Bit64s)target - (Bit64s)site) >> 4, 21)) return false;
++	memcpy(saved, site, DRC_LINK_PATCH_SIZE);
++	ia64_bundle_at(site, IA64_MIB, IA64_NOP_M, IA64_NOP_I, IA64_BR_COND);
++	gen_fill_jump_to((DRC_PTR_SIZE_IM)site, target);
++	cache_block_closing(site, DRC_LINK_PATCH_SIZE);
++	return true;
++}
++
++static void gen_link_unpatch(Bit8u * site,const Bit8u * saved) {
++	memcpy(site, saved, DRC_LINK_PATCH_SIZE);
++	cache_block_closing(site, DRC_LINK_PATCH_SIZE);
++}
++#endif
++
++#if defined(DRC_USE_INLINE_FPU)
++// FP loads and stores through the address in r
++static void ia64_ldfd(Bit8u f,HostReg r) {
++	Ia64Insn i = ia64_insn(IA64_T_M, IA64_LDFD(f, r), 0, r, 0);
++	i.fw = f;
++	i.flags = IA64_F_MEM;
++	ia64_emit(i);
++}
++
++static void ia64_stfd(Bit8u f,HostReg r) {
++	Ia64Insn i = ia64_insn(IA64_T_M, IA64_STFD(f, r), 0, r, 0);
++	i.fr0 = f;
++	i.flags = IA64_F_MEM | IA64_F_STORE;
++	ia64_emit(i);
++}
++
++// dest = &fpu.regs[idx] (or &fpu.tags[idx])
++static void ia64_fpu_slot(HostReg dest,HostReg idx,bool tag) {
++	__ASSERT(sizeof(fpu.regs[0]) == 8 && sizeof(fpu.tags[0]) == 4, "ia64: fpu layout\n");
++	HostReg base = tag ? HOST_L15 : HOST_L14;
++	ia64_a(IA64_SHLADD(dest, idx, tag ? 2 : 3, base), dest, idx, base);
++}
++
++static void gen_fpu_set_tag(HostReg idx,Bitu tag) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, idx, true);
++	gen_mov_imm64(HOST_T1, tag);
++	ia64_st(2, HOST_T1, HOST_T0);
++}
++
++// fpu.regs[dst] = fpu.regs[src] with its tag
++static void gen_fpu_copy(HostReg dst,HostReg src) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, src, false);
++	ia64_fpu_slot(HOST_T1, dst, false);
++	ia64_ld(3, HOST_T2, HOST_T0);
++	ia64_st(3, HOST_T2, HOST_T1);
++	ia64_fpu_slot(HOST_T0, src, true);
++	ia64_fpu_slot(HOST_T1, dst, true);
++	ia64_ld(2, HOST_T2, HOST_T0);
++	ia64_st(2, HOST_T2, HOST_T1);
++}
++
++static void gen_fpu_xchg(HostReg a,HostReg b) {
++	IA64_SEQ;
++	for (int tag = 0; tag < 2; tag++) {
++		ia64_fpu_slot(HOST_T0, a, tag);
++		ia64_fpu_slot(HOST_T1, b, tag);
++		ia64_ld(tag ? 2 : 3, HOST_T2, HOST_T0);
++		ia64_ld(tag ? 2 : 3, HOST_R17, HOST_T1);
++		ia64_st(tag ? 2 : 3, HOST_R17, HOST_T0);
++		ia64_st(tag ? 2 : 3, HOST_T2, HOST_T1);
++	}
++}
++
++// fpu.regs[idx] from the guest single (lo) or double (hi:lo) bit pattern
++static void gen_fpu_load(HostReg idx,HostReg lo,HostReg hi,bool f64) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, idx, false);
++	if (f64) {
++		ia64_a(IA64_ADDS(HOST_T1, 4, HOST_T0), HOST_T1, HOST_T0, 0);
++		ia64_st(2, lo, HOST_T0);
++		ia64_st(2, hi, HOST_T1);
++		return;
++	}
++	ia64_f(IA64_T_M, IA64_SETF_S(6, lo), 0, lo, 6, 0, 0);
++	ia64_stfd(6, HOST_T0);
++}
++
++// guest single (lo) or double (hi:lo) bit pattern of fpu.regs[idx]
++static void gen_fpu_store(HostReg idx,HostReg lo,HostReg hi,bool f64) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, idx, false);
++	if (f64) {
++		ia64_a(IA64_ADDS(HOST_T1, 4, HOST_T0), HOST_T1, HOST_T0, 0);
++		ia64_ld(2, lo, HOST_T0);
++		ia64_ld(2, hi, HOST_T1);
++		return;
++	}
++	ia64_ldfd(6, HOST_T0);
++	ia64_f(IA64_T_F, IA64_FNORM_S(6, 6), 0, 0, 6, 6, 0);
++	ia64_f(IA64_T_M, IA64_GETF_S(lo, 6), lo, 0, 0, 6, 0);
++}
++
++// an F unit fma, fnma or other instruction reading up to three FP registers,
++// qualified by predicate qp
++static void ia64_fp(Bit8u qp,Bit64u bits,Bit8u fw,Bit8u fr0,Bit8u fr1,Bit8u fr2) {
++	Ia64Insn i = ia64_insn(IA64_T_F, IA64_QP(qp, bits), 0, 0, 0);
++	i.qp = qp;
++	i.fw = fw;
++	i.fr0 = fr0;
++	i.fr1 = fr1;
++	i.fr2 = fr2;
++	ia64_emit(i);
++}
++
++// f8 = f7 / f9 rounded to double as GCC divides inline (the default maximum
++// throughput sequence); for zero, infinite and NaN operands frcpa gives it
++static void ia64_fdiv(void) {
++	Ia64Insn r = ia64_insn(IA64_T_F, IA64_FRCPA(8, 6, 7, 9), 0, 0, 0);
++	r.fw = 8;
++	r.fr0 = 7;
++	r.fr1 = 9;
++	r.pw0 = 6;
++	ia64_emit(r);
++	ia64_fp(6, IA64_FMAX(IA64_FNMA_BASE, 1, 6, 9, 8, 1), 6, 9, 8, 0);	// e = 1 - b * y
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 10, 6, 6, 0), 10, 6, 0, 0);	// e2 = e * e
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 6, 8, 6, 8), 6, 8, 6, 0);	// y1 = y + y * e
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 11, 10, 10, 0), 11, 10, 0, 0);	// e4 = e2 * e2
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 6, 6, 10, 6), 6, 10, 0, 0);	// y2 = y1 + y1 * e2
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 6, 6, 11, 6), 6, 11, 0, 0);	// y3 = y2 + y2 * e4
++	ia64_fp(6, IA64_FMAX(IA64_FMA_D_BASE, 1, 10, 7, 6, 0), 10, 7, 6, 0);	// q = a * y3
++	ia64_fp(6, IA64_FMAX(IA64_FNMA_BASE, 1, 7, 9, 10, 7), 7, 9, 10, 7);	// r = a - b * q
++	ia64_fp(6, IA64_FMAX(IA64_FMA_D_BASE, 0, 8, 7, 6, 10), 8, 7, 6, 10);	// q + r * y3
++}
++
++// fpu.regs[st] = fpu.regs[st] op fpu.regs[other] in double precision
++static void gen_fpu_arith(DrcFpuOp op,HostReg st,HostReg other) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, st, false);
++	ia64_fpu_slot(HOST_T1, other, false);
++	if (op == DRC_FPU_DIV || op == DRC_FPU_DIVR) {
++		bool rev = op == DRC_FPU_DIVR;
++		ia64_ldfd(7, rev ? HOST_T1 : HOST_T0);
++		ia64_ldfd(9, rev ? HOST_T0 : HOST_T1);
++		ia64_fdiv();
++		ia64_stfd(8, HOST_T0);
++		return;
++	}
++	ia64_ldfd(6, HOST_T0);
++	ia64_ldfd(7, HOST_T1);
++	switch (op) {
++		case DRC_FPU_ADD: ia64_f(IA64_T_F, IA64_FADD_D(6, 6, 7), 0, 0, 6, 6, 7); break;
++		case DRC_FPU_MUL: ia64_f(IA64_T_F, IA64_FMPY_D(6, 6, 7), 0, 0, 6, 6, 7); break;
++		case DRC_FPU_SUB: ia64_f(IA64_T_F, IA64_FSUB_D(6, 6, 7), 0, 0, 6, 6, 7); break;
++		default: ia64_f(IA64_T_F, IA64_FSUB_D(6, 7, 6), 0, 0, 6, 7, 6); break;
++	}
++	ia64_stfd(6, HOST_T0);
++}
++
++// fpu.regs[idx] from the 32bit (dword) or 16bit integer in val
++static void gen_fpu_fild(HostReg idx,HostReg val,bool dword) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, idx, false);
++	ia64_i(dword ? IA64_I29(0x16, HOST_T1, val) : IA64_SXT2(HOST_T1, val), HOST_T1, val);
++	ia64_f(IA64_T_M, IA64_SETF_SIG(6, HOST_T1), 0, HOST_T1, 6, 0, 0);
++	ia64_f(IA64_T_F, IA64_FCVT_XF(6, 6), 0, 0, 6, 6, 0);
++	ia64_stfd(6, HOST_T0);
++}
++
++#if defined(DRC_USE_INLINE_FPU_MISC)
++// a predicated move of a constant
++static void ia64_addl_qp(Bit8u qp,HostReg r,Bit32s imm) {
++	Ia64Insn i = ia64_insn(IA64_T_A, IA64_QP(qp, IA64_ADDL(r, imm, HOST_R0)), r, 0, 0);
++	i.qp = qp;
++	ia64_emit(i);
++}
++
++// C3, C2 and C0 of fpu.sw from comparing fpu.regs[st] with fpu.regs[other] as
++// FPU_FCOM: all set if a tag is not valid or zero, NaN compares as greater
++static void gen_fpu_compare(HostReg st,HostReg other) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, st, false);
++	ia64_fpu_slot(HOST_T1, other, false);
++	ia64_ldfd(6, HOST_T0);
++	ia64_ldfd(7, HOST_T1);
++	Ia64Insn lt = ia64_insn(IA64_T_F, IA64_FCMP_LT_UNC(6, 0, 6, 7), 0, 0, 0);
++	lt.fr0 = 6;
++	lt.fr1 = 7;
++	lt.pw0 = 6;
++	ia64_emit(lt);
++	Ia64Insn eq = ia64_insn(IA64_T_F, IA64_FCMP_EQ_UNC(7, 0, 6, 7), 0, 0, 0);
++	eq.fr0 = 6;
++	eq.fr1 = 7;
++	eq.pw0 = 7;
++	ia64_emit(eq);
++	ia64_a(IA64_ADDL(HOST_T2, 0, HOST_R0), HOST_T2, 0, 0);
++	ia64_addl_qp(6, HOST_T2, 0x100);
++	ia64_addl_qp(7, HOST_T2, 0x4000);
++	ia64_fpu_slot(HOST_T0, st, true);
++	ia64_fpu_slot(HOST_T1, other, true);
++	ia64_ld(2, HOST_T0, HOST_T0);
++	ia64_ld(2, HOST_T1, HOST_T1);
++	ia64_a(IA64_OR(HOST_T0, HOST_T0, HOST_T1), HOST_T0, HOST_T0, HOST_T1);
++	ia64_a(IA64_AND_IMM(HOST_T0, 2, HOST_T0), HOST_T0, HOST_T0, 0);
++	ia64_cmp(IA64_CMP_EQ(8, 9, HOST_R0, HOST_T0), 8, 9, HOST_R0, HOST_T0);
++	ia64_addl_qp(9, HOST_T2, 0x4500);
++	HostReg a = gen_addr(&fpu.sw, HOST_R18);
++	ia64_ld(1, HOST_R17, a);
++	ia64_a(IA64_ADDL(HOST_T1, 0x4500, HOST_R0), HOST_T1, 0, 0);
++	ia64_a(IA64_ANDCM(HOST_R17, HOST_R17, HOST_T1), HOST_R17, HOST_R17, HOST_T1);
++	ia64_a(IA64_OR(HOST_R17, HOST_R17, HOST_T2), HOST_R17, HOST_R17, HOST_T2);
++	ia64_st(1, HOST_R17, a);
++}
++
++// f15 = square root of f8 rounded to double: the minimum latency sequence of
++// sysdeps/ia64/fpu/e_sqrt.S (Intel), status field 1 for the iteration; for
++// zero, infinity, NaN and negative operands frsqrta gives the result
++static void ia64_fsqrt(void) {
++	static const Bit32u c[5] = { 0x3fc00000, 0x40200000, 0x40fc0000, 0x41670000, 0x408c0000 };	// 3/2 5/2 63/8 231/16 35/8
++	Ia64Insn r = ia64_insn(IA64_T_F, IA64_FRSQRTA(7, 6, 8), 0, 0, 0);
++	r.fw = 7;
++	r.fr0 = 8;
++	r.pw0 = 6;
++	ia64_emit(r);
++	// +1/2 in f9, the constants in f10-f14
++	ia64_a(IA64_ADDL(HOST_T0, 0x0fffe, HOST_R0), HOST_T0, 0, 0);
++	ia64_f(IA64_T_M, IA64_SETF_EXP(9, HOST_T0), 0, HOST_T0, 9, 0, 0);
++	for (Bitu i = 0; i < 5; i++) {
++		HostReg t = i & 1 ? HOST_T1 : HOST_T2;
++		ia64_movl(t, c[i]);
++		ia64_f(IA64_T_M, IA64_SETF_S(10 + i, t), 0, t, 10 + i, 0, 0);
++	}
++	ia64_fp(0, IA64_FMERGE_S(15, 7, 7), 15, 7, 0, 0);
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 6, 9, 7, 0), 6, 9, 7, 0);	// h = 1/2 * y0
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 7, 8, 7, 0), 7, 8, 7, 0);	// g = a * y0
++	ia64_fp(6, IA64_FMAX(IA64_FNMA_BASE, 1, 9, 7, 6, 9), 9, 7, 6, 9);	// e = 1/2 - g * h
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 10, 11, 9, 10), 10, 11, 9, 10);	// S = 3/2 + 5/2 * e
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 11, 9, 9, 0), 11, 9, 9, 0);	// e2 = e * e
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 12, 13, 9, 12), 12, 13, 9, 12);	// t = 63/8 + 231/16 * e
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 10, 11, 10, 9), 10, 11, 10, 9);	// S1 = e + e2 * S
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 11, 11, 11, 0), 11, 11, 11, 0);	// e4 = e2 * e2
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 9, 9, 12, 14), 9, 9, 12, 14);	// t1 = 35/8 + e * t
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 12, 10, 7, 7), 12, 10, 7, 7);	// G = g + S1 * g
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 7, 7, 11, 0), 7, 7, 11, 0);	// E = g * e4
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 10, 11, 9, 10), 10, 11, 9, 10);	// u = S1 + e4 * t1
++	ia64_fp(6, IA64_FMAX(IA64_FMA_D_BASE, 1, 7, 9, 7, 12), 7, 9, 7, 12);	// g1 = G + t1 * E
++	ia64_fp(6, IA64_FMAX(IA64_FMA_BASE, 1, 6, 10, 6, 6), 6, 10, 6, 6);	// h1 = h + u * h
++	ia64_fp(6, IA64_FMAX(IA64_FNMA_BASE, 1, 9, 7, 7, 8), 9, 7, 7, 8);	// d = a - g1 * g1
++	ia64_fp(6, IA64_FMAX(IA64_FMA_D_BASE, 0, 15, 9, 6, 7), 15, 9, 6, 7);	// g2 = g1 + d * h1
++}
++
++static void gen_fpu_unary(DrcFpuUnary op,HostReg st) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_R17, st, false);
++	switch (op) {
++		case DRC_FPU_CHS:
++			ia64_ldfd(6, HOST_R17);
++			ia64_fp(0, IA64_FMERGE_NS(6, 6, 6), 6, 6, 0, 0);
++			ia64_stfd(6, HOST_R17);
++			break;
++		case DRC_FPU_ABS:
++			ia64_ldfd(6, HOST_R17);
++			ia64_fp(0, IA64_FMERGE_S(6, 0, 6), 6, 6, 0, 0);
++			ia64_stfd(6, HOST_R17);
++			break;
++		default:
++			ia64_ldfd(8, HOST_R17);
++			ia64_fsqrt();
++			ia64_stfd(15, HOST_R17);
++			break;
++	}
++}
++
++// f6 converted to an integer in the rounding mode fpu.round: it is put into
++// the rounding control of status field 0 for the conversion (the x87 and the
++// IA-64 encodings are the same), the instructions around ar.fpsr are
++// separated by stops
++static void ia64_fcvt_round(void) {
++	ia64_emit(ia64_insn(IA64_T_M, IA64_MOV_FROM_ARM(HOST_R17, IA64_AR_FPSR), HOST_R17, 0, 0));
++	ia64_ld(2, HOST_R18, gen_addr(&fpu.round, HOST_T1));
++	ia64_i2(IA64_DEP(HOST_T1, HOST_R18, HOST_R17, 10, 2), HOST_T1, HOST_R18, HOST_R17);
++	ia64_emit(ia64_insn(IA64_T_M, IA64_MOV_TO_ARM(IA64_AR_FPSR, HOST_T1), 0, HOST_T1, 0));
++	ia64_flush();
++	ia64_fp(0, IA64_FCVT_FX(6, 6), 6, 6, 0, 0);
++	ia64_flush();
++	ia64_emit(ia64_insn(IA64_T_M, IA64_MOV_TO_ARM(IA64_AR_FPSR, HOST_R17), 0, HOST_R17, 0));
++	ia64_flush();
++}
++
++// 32bit integer of fpu.regs[st] for FIST
++static void gen_fpu_fist(HostReg dest,HostReg st) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_T0, st, false);
++	ia64_ldfd(6, HOST_T0);
++	ia64_fcvt_round();
++	ia64_f(IA64_T_M, IA64_GETF_SIG(dest, 6), dest, 0, 0, 6, 0);
++}
++
++// fpu.regs[st] rounded through a 64bit integer as FPU_FRNDINT
++static void gen_fpu_frndint(HostReg st) {
++	IA64_SEQ;
++	ia64_fpu_slot(HOST_R16, st, false);
++	ia64_ldfd(6, HOST_R16);
++	ia64_fcvt_round();
++	ia64_fp(0, IA64_FCVT_XF(6, 6), 6, 6, 0, 0);
++	ia64_fp(0, IA64_FMAX(IA64_FMA_D_BASE, 0, 6, 6, 1, 0), 6, 6, 0, 0);	// fnorm.d
++	ia64_stfd(6, HOST_R16);
++}
++#endif
++#endif
++
++// the code cache is allocated by the shared code, every instruction bundle is
++// 16 byte aligned there
++static void cache_block_before_close(void) {}
++
++static void cache_block_closing(Bit8u* block_start,Bitu block_size) {
++#if defined(__ia64__)
++	// the instruction cache lines are at least 32 bytes
++	for (Bit8u* p = (Bit8u*)((Bit64u)block_start & ~(Bit64u)31); p < block_start + block_size; p += 32)
++		__asm__ __volatile__ ("fc %0" :: "r"(p) : "memory");
++	__asm__ __volatile__ (";; sync.i;; srlz.i;;" ::: "memory");
++#endif
++}
++
++// gen_run_code is assumed to be called exactly once; the instructions using
++// ar.pfs and b0 stay in their own bundles
++static Bit8u* epilog_addr;
++static void gen_run_code(void) {
++	IA64_SEQ;
++	// prolog: the register stack frame, return link, base registers
++	Ia64Insn alloc = ia64_insn(IA64_T_M, IA64_ALLOC(HOST_PFS, RUN_INS + RUN_LOCALS + RUN_OUTS, RUN_INS + RUN_LOCALS), HOST_PFS, 0, 0);
++	alloc.flags = IA64_F_FIRST;
++	ia64_emit(alloc);
++	ia64_flush();
++	ia64_i(IA64_MOV_FROM_BR(HOST_RP, 0), HOST_RP, 0);
++	ia64_flush();
++	gen_mov_imm64(FC_REGS_ADDR, (Bit64u)&cpu_regs);
++	gen_mov_imm64(FC_SEGS_ADDR, (Bit64u)&Segs);
++	gen_mov_imm64(DYNREC_REG, (Bit64u)&core_dynrec);
++	gen_mov_imm64(HOST_L10, (Bit64u)&lflags.var1);
++	gen_mov_imm64(HOST_L11, (Bit64u)&lflags.var2);
++	gen_mov_imm64(HOST_L12, (Bit64u)&lflags.res);
++	gen_mov_imm64(HOST_L13, (Bit64u)&lflags.type);
++#if C_FPU
++	gen_mov_imm64(HOST_L14, (Bit64u)&fpu.regs[0]);
++	gen_mov_imm64(HOST_L15, (Bit64u)&fpu.tags[0]);
++#endif
++#if defined(DRC_USE_INLINE_MEMORY)
++	gen_mov_imm64(TLBR_REG, (Bit64u)&paging.tlb.read);
++	gen_mov_imm64(TLBW_REG, (Bit64u)&paging.tlb.write);
++#endif
++	ia64_mov_to_br(6, HOST_IN0);
++	ia64_br(IA64_BR_IND(6), 0, 6);
++	ia64_flush();
++
++	// epilog, FC_RETOP is already the return value
++	epilog_addr = cache.pos;
++	ia64_i(IA64_MOV_TO_AR(IA64_AR_PFS, HOST_PFS), 0, HOST_PFS);
++	ia64_flush();
++	ia64_mov_to_br(0, HOST_RP);
++	ia64_flush();
++	ia64_br(IA64_BR_RET(0), 0, 0);
++	ia64_flush();
++}
++
++// return from a function through the epilog of gen_run_code
++static void gen_return_function(void) {
++	gen_fill_jump_to(gen_create_jump(), epilog_addr);
++}
++
++static Bit64u ia64_gp(void) {
++	return ((Bit64u*)(void*)&gen_run_code)[1];
++}
++
++// the descriptor the C code calls gen_run_code through
++static Bit64u ia64_run_desc[2];
++static void* gen_runcode_descriptor(Bit8u* entry) {
++	ia64_run_desc[0] = (Bit64u)entry;
++	ia64_run_desc[1] = ia64_gp();
++	return ia64_run_desc;
++}
++
++static Bit32u DRC_CALL_CONV dynrec_dimul_dword_simple(Bit32u op1,Bit32u op2) DRC_FC;
++
++// the simple function of flags_type (or fct_ptr) as code into the queue, false
++// if it is called
++static bool ia64_fill_code(void* fct_ptr,Bitu flags_type) {
++	HostReg r = FC_RETOP, a = FC_OP1, b = FC_OP2;
++	if (fct_ptr == (void*)&dynrec_dimul_dword_simple) {
++		// the low dword of op1*op2 from 16bit products on the integer side:
++		// al*bl + ((hi16(al*bl) + lo16(al*bh) + lo16(ah*bl)) << 16)
++		ia64_i(IA64_EXTRU(HOST_T0, b, 16, 16), HOST_T0, b);
++		ia64_i2(IA64_DEP(HOST_T1, b, b, 16, 16), HOST_T1, b, b);
++		ia64_i2(IA64_PMPYSHR2_U(HOST_T2, a, b, 16), HOST_T2, a, b);
++		ia64_i2(IA64_PMPYSHR2_U(HOST_T0, a, HOST_T0, 0), HOST_T0, a, HOST_T0);
++		ia64_i2(IA64_PMPYSHR2_U(HOST_T1, a, HOST_T1, 0), HOST_T1, a, HOST_T1);
++		ia64_a(IA64_ADD(HOST_T0, HOST_T2, HOST_T0), HOST_T0, HOST_T2, HOST_T0);
++		ia64_i(IA64_DEPZ(HOST_T0, HOST_T0, 16, 16), HOST_T0, HOST_T0);
++		ia64_a(IA64_ADD(r, HOST_T0, HOST_T1), r, HOST_T0, HOST_T1);
++		return true;
++	}
++	bool carry = (flags_type & DRC_FTYPE_CF) != 0;
++	flags_type &= ~DRC_FTYPE_CF;
++	Bitu size = 4;
++	switch (flags_type) {
++		case t_ADDb: case t_ORb: case t_ADCb: case t_SBBb: case t_ANDb: case t_SUBb: case t_XORb:
++		case t_INCb: case t_DECb: case t_NEGb: case t_SHLb: case t_SHRb: case t_SARb:
++			size = 1;
++			break;
++		case t_ADDw: case t_ORw: case t_ADCw: case t_SBBw: case t_ANDw: case t_SUBw: case t_XORw:
++		case t_INCw: case t_DECw: case t_NEGw: case t_SHLw: case t_SHRw: case t_SARw:
++			size = 2;
++			break;
++		default:
++			break;
++	}
++	if (flags_type == t_DSHLd || flags_type == t_DSHRd) {
++		// count 0 keeps op1, otherwise SHLD (a << c) | (b >> (32-c)),
++		// SHRD (a >> c) | (b << (32-c)) on the zero-extended right operand
++		bool left = flags_type == t_DSHLd;
++		HostReg c = HOST_T1, z = HOST_T2, f = HOST_T0, k = HOST_R17;
++		HostReg l = left ? a : b, rs = left ? b : a;
++		ia64_a(IA64_AND_IMM(c, 31, FC_OP3), c, FC_OP3, 0);
++		ia64_i(IA64_ZXT4(z, rs), z, rs);
++		ia64_a(IA64_MOV(r, a), r, a, 0);
++		ia64_cmp(IA64_CMP4_EQ(6, 7, HOST_R0, c), 6, 7, HOST_R0, c);
++		ia64_a(IA64_SUB_IMM(k, 32, c), k, c, 0);
++		ia64_i2(IA64_SHL(f, l, left ? c : k), f, l, left ? c : k);
++		ia64_i2(IA64_SHRU(z, z, left ? k : c), z, z, left ? k : c);
++		Ia64Insn o = ia64_insn(IA64_T_A, IA64_QP(7, IA64_OR(r, f, z)), r, f, z);
++		o.qp = 7;
++		ia64_emit(o);
++		return true;
++	}
++	if (carry && (flags_type == t_ADCb || flags_type == t_ADCw || flags_type == t_ADCd)) {
++		ia64_a(IA64_ADD(r, a, b), r, a, b);
++		ia64_a(IA64_ADD(r, r, FC_OP3), r, r, FC_OP3);
++	} else if (carry && (flags_type == t_SBBb || flags_type == t_SBBw || flags_type == t_SBBd)) {
++		ia64_a(IA64_SUB(r, a, b), r, a, b);
++		ia64_a(IA64_SUB(r, r, FC_OP3), r, r, FC_OP3);
++	} else switch (flags_type) {
++		case t_ADDb: case t_ADDw: case t_ADDd: ia64_a(IA64_ADD(r, a, b), r, a, b); break;
++		case t_ORb: case t_ORw: case t_ORd: ia64_a(IA64_OR(r, a, b), r, a, b); break;
++		case t_ANDb: case t_ANDw: case t_ANDd: ia64_a(IA64_AND(r, a, b), r, a, b); break;
++		case t_SUBb: case t_SUBw: case t_SUBd: ia64_a(IA64_SUB(r, a, b), r, a, b); break;
++		case t_XORb: case t_XORw: case t_XORd: ia64_a(IA64_XOR(r, a, b), r, a, b); break;
++		case t_CMPb: case t_CMPw: case t_CMPd: case t_TESTb: case t_TESTw: case t_TESTd: return true;
++		case t_INCb: case t_INCw: case t_INCd: ia64_a(IA64_ADDS(r, 1, a), r, a, 0); break;
++		case t_DECb: case t_DECw: case t_DECd: ia64_a(IA64_ADDS(r, -1, a), r, a, 0); break;
++		case t_NEGb: case t_NEGw: case t_NEGd: ia64_a(IA64_SUB(r, HOST_R0, a), r, 0, a); break;
++		case t_SHLb: case t_SHLw: case t_SHLd: case t_SHRb: case t_SHRw: case t_SHRd: case t_SARb: case t_SARw: case t_SARd:
++			// counts are below 32 as for the simple functions
++			ia64_a(IA64_AND_IMM(HOST_T1, 31, b), HOST_T1, b, 0);
++			gen_shift_op(flags_type <= t_SHLd ? DRC_SHIFT_SHL : flags_type <= t_SHRd ? DRC_SHIFT_SHR : DRC_SHIFT_SAR,
++				r, a, HOST_T1, size);
++			break;
++		default:
++			return false;
++	}
++	if (size < 4) ia64_extend(r, r, size, false);
++	return true;
++}
++
++// called when a call to a function can be replaced by a call to a simpler
++// function or its code; the instructions being generated stay queued
++static void gen_fill_function_ptr(Bit8u * pos,void* fct_ptr,Bitu flags_type) {
++	Ia64Insn q[IA64_QUEUE];
++	Bitu qn = ia64_qn, depth = ia64_depth;
++	Bit8u* save_pos = cache.pos;
++	memcpy(q, ia64_q, sizeof(q));
++	ia64_qn = 0;
++	ia64_depth = 1;
++	// packed into a buffer first, the code is position independent; a call
++	// stays when it does not fit the stanza
++	Bit64u buf[IA64_STANZA / 8 * 4];
++	cache.pos = (Bit8u*)buf;
++	bool code = ia64_fill_code(fct_ptr, flags_type);
++	if (code) ia64_flush();
++	ia64_qn = 0;
++	Bitu size = cache.pos - (Bit8u*)buf;
++	__ASSERT(size <= sizeof(buf), "ia64: fill code overflow\n");
++	if (code && size <= IA64_STANZA) {
++		memcpy(pos, buf, size);
++		ia64_pad(pos + size, pos + IA64_STANZA);
++	} else ia64_call_at(pos, fct_ptr);
++	memcpy(ia64_q, q, sizeof(q));
++	ia64_qn = qn;
++	ia64_depth = depth;
++	cache.pos = save_pos;
++}
++
++// mov 16bit value from Segs[index] into dest_reg using FC_SEGS_ADDR (index modulo 2 must be zero)
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_seg16_to_reg(HostReg dest_reg,Bitu index) {
++	gen_ld(1, dest_reg, (Bit8u*)&Segs + index);
++}
++
++// mov 32bit value from Segs[index] into dest_reg using FC_SEGS_ADDR (index modulo 4 must be zero)
++static void gen_mov_seg32_to_reg(HostReg dest_reg,Bitu index) {
++	gen_ld(2, dest_reg, (Bit8u*)&Segs + index);
++}
++
++// add a 32bit value from Segs[index] to a full register using FC_SEGS_ADDR (index modulo 4 must be zero)
++static void gen_add_seg32_to_reg(HostReg reg,Bitu index) {
++	gen_add(reg, (Bit8u*)&Segs + index);
++}
++
++// mov 16bit value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (index modulo 2 must be zero)
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_regval16_to_reg(HostReg dest_reg,Bitu index) {
++	gen_ld(1, dest_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// mov 32bit value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (index modulo 4 must be zero)
++static void gen_mov_regval32_to_reg(HostReg dest_reg,Bitu index) {
++	gen_ld(2, dest_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move an 8bit value from cpu_regs[index]  into dest_reg using FC_REGS_ADDR
++// the upper 24bit of the destination register can be destroyed
++// this function does not use FC_OP1/FC_OP2 as dest_reg as these
++// registers might not be directly byte-accessible on some architectures
++static void gen_mov_regbyte_to_reg_low(HostReg dest_reg,Bitu index) {
++	gen_ld(0, dest_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move an 8bit value from cpu_regs[index]  into dest_reg using FC_REGS_ADDR
++// the upper 24bit of the destination register can be destroyed
++// this function can use FC_OP1/FC_OP2 as dest_reg which are
++// not directly byte-accessible on some architectures
++static void INLINE gen_mov_regbyte_to_reg_low_canuseword(HostReg dest_reg,Bitu index) {
++	gen_ld(0, dest_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move 16bit of register into cpu_regs[index] using FC_REGS_ADDR (index modulo 2 must be zero)
++static void gen_mov_regval16_from_reg(HostReg src_reg,Bitu index) {
++	gen_st(1, src_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move 32bit of register into cpu_regs[index] using FC_REGS_ADDR (index modulo 4 must be zero)
++static void gen_mov_regval32_from_reg(HostReg src_reg,Bitu index) {
++	gen_st(2, src_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move the lowest 8bit of a register into cpu_regs[index] using FC_REGS_ADDR
++static void gen_mov_regbyte_from_reg_low(HostReg src_reg,Bitu index) {
++	gen_st(0, src_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// add a 32bit value from cpu_regs[index] to a full register using FC_REGS_ADDR (index modulo 4 must be zero)
++static void gen_add_regval32_to_reg(HostReg reg,Bitu index) {
++	gen_add(reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move 32bit (dword==true) or 16bit (dword==false) of a register into cpu_regs[index] using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
++static void gen_mov_regword_from_reg(HostReg src_reg,Bitu index,bool dword) {
++	gen_st(dword ? 2 : 1, src_reg, (Bit8u*)&cpu_regs + index);
++}
++
++// move a 32bit (dword==true) or 16bit (dword==false) value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
++// 16bit moves may destroy the upper 16bit of the destination register
++static void gen_mov_regword_to_reg(HostReg dest_reg,Bitu index,bool dword) {
++	gen_ld(dword ? 2 : 1, dest_reg, (Bit8u*)&cpu_regs + index);
++}
