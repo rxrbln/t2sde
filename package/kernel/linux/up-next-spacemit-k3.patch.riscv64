@@ -1,0 +1,2462 @@
+diff --git a/Documentation/devicetree/bindings/pci/snps,dw-pcie.yaml b/Documentation/devicetree/bindings/pci/snps,dw-pcie.yaml
+index b3216141881c..91bbbc8924f6 100644
+--- a/Documentation/devicetree/bindings/pci/snps,dw-pcie.yaml
++++ b/Documentation/devicetree/bindings/pci/snps,dw-pcie.yaml
+@@ -27,8 +27,11 @@ allOf:
+   - $ref: /schemas/pci/snps,dw-pcie-common.yaml#
+   - if:
+       not:
+-        required:
+-          - msi-map
++        anyOf:
++          - required:
++              - msi-map
++          - required:
++              - msi-parent
+     then:
+       properties:
+         interrupt-names:
+diff --git a/Documentation/devicetree/bindings/pci/spacemit,k1-pcie-host.yaml b/Documentation/devicetree/bindings/pci/spacemit,k1-pcie-host.yaml
+index c4c00b5fcdc0..54817d6fd9af 100644
+--- a/Documentation/devicetree/bindings/pci/spacemit,k1-pcie-host.yaml
++++ b/Documentation/devicetree/bindings/pci/spacemit,k1-pcie-host.yaml
+@@ -14,26 +14,29 @@ description: >
+   PCIe IP.  The controller uses the DesignWare built-in MSI interrupt
+   controller, and supports 256 MSIs.
+ 
+-allOf:
+-  - $ref: /schemas/pci/snps,dw-pcie.yaml#
+-
+ properties:
+   compatible:
+-    const: spacemit,k1-pcie
++    enum:
++      - spacemit,k1-pcie
++      - spacemit,k3-pcie
+ 
+   reg:
++    minItems: 4
+     items:
+       - description: DesignWare PCIe registers
+       - description: ATU address space
+       - description: PCIe configuration space
+       - description: Link control registers
++      - description: Data Bus Interface (DBI) shadow registers.
+ 
+   reg-names:
++    minItems: 4
+     items:
+       - const: dbi
+       - const: atu
+       - const: config
+       - const: link
++      - const: dbi2
+ 
+   clocks:
+     items:
+@@ -66,6 +69,8 @@ properties:
+   interrupt-names:
+     const: msi
+ 
++  msi-parent: true
++
+   spacemit,apmu:
+     $ref: /schemas/types.yaml#/definitions/phandle-array
+     description:
+@@ -84,7 +89,8 @@ patternProperties:
+ 
+     properties:
+       phys:
+-        maxItems: 1
++        minItems: 1
++        maxItems: 6
+ 
+       vpcie3v3-supply:
+         description:
+@@ -96,13 +102,43 @@ patternProperties:
+ 
+     unevaluatedProperties: false
+ 
++allOf:
++  - $ref: /schemas/pci/snps,dw-pcie.yaml#
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: spacemit,k1-pcie
++    then:
++      properties:
++        reg:
++          maxItems: 4
++
++        reg-names:
++          maxItems: 4
++
++      patternProperties:
++        '^pcie@':
++          properties:
++            phys:
++              maxItems: 1
++
++      required:
++        - interrupts
++        - interrupt-names
++    else:
++      properties:
++        reg:
++          minItems: 5
++
++        reg-names:
++          minItems: 5
++
+ required:
+   - clocks
+   - clock-names
+   - resets
+   - reset-names
+-  - interrupts
+-  - interrupt-names
+   - spacemit,apmu
+ 
+ unevaluatedProperties: false
+diff --git a/Documentation/devicetree/bindings/ufs/spacemit,k3-ufshc.yaml b/Documentation/devicetree/bindings/ufs/spacemit,k3-ufshc.yaml
+new file mode 100644
+index 000000000000..e6cb6fb2496c
+--- /dev/null
++++ b/Documentation/devicetree/bindings/ufs/spacemit,k3-ufshc.yaml
+@@ -0,0 +1,54 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/ufs/spacemit,k3-ufshc.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K3 SoC UFS Host Controller
++
++maintainers:
++  - Yixun Lan <dlan@kernel.org>
++
++properties:
++  compatible:
++    const: spacemit,k3-ufshc
++
++  reg:
++    maxItems: 1
++
++  clocks:
++    maxItems: 2
++
++  clock-names:
++    items:
++      - const: aclk
++      - const: ref_clk
++
++  resets:
++    maxItems: 1
++
++required:
++  - reg
++  - clocks
++  - clock-names
++  - resets
++
++allOf:
++  - $ref: ufs-common.yaml
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k3-clocks.h>
++    #include <dt-bindings/reset/spacemit,k3-resets.h>
++    ufs@c0e00000 {
++        compatible = "spacemit,k3-ufshc";
++        reg = <0xc0e00000 0x40000>;
++        clocks = <&syscon_apmu CLK_APMU_UFS_ACLK>,
++        <&syscon_apmu CLK_APMU_UFS_REFCLK>;
++        clock-names = "aclk", "ref_clk";
++        resets = <&syscon_apmu RESET_APMU_UFS_ACLK>;
++        freq-table-hz = <491520000 491520000 19200000 19200000>;
++        lanes-per-direction = <2>;
++    };
+diff --git a/arch/riscv/boot/dts/spacemit/k3-com260-ifx.dts b/arch/riscv/boot/dts/spacemit/k3-com260-ifx.dts
+index a5c08a7a781a..76b005e1b9f1 100644
+--- a/arch/riscv/boot/dts/spacemit/k3-com260-ifx.dts
++++ b/arch/riscv/boot/dts/spacemit/k3-com260-ifx.dts
+@@ -32,6 +32,49 @@ eeprom@50 {
+ 		read-only;
+ 		size = <256>;
+ 		status = "okay";
++        };
++};
++
++&combophy {
++	spacemit,apmu = <&syscon_apmu 0x16>;
++	status = "okay";
++};
++
++
++&pcie0_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie0_0_cfg>;
++	num-lanes = <4>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 0 PHY_TYPE_PCIE>,
++		       <&combophy 1 PHY_TYPE_PCIE>;
++	};
++};
++
++&pcie3_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie3_0_cfg>;
++	num-lanes = <1>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 4 PHY_TYPE_PCIE>;
++	};
++};
++
++&pcie4_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie4_0_cfg>;
++	num-lanes = <1>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 5 PHY_TYPE_PCIE>;
+ 	};
+ };
+ 
+@@ -52,3 +95,42 @@ &sdhci0 {
+ 	sd-uhs-sdr104;
+ 	status = "okay";
+ };
++
++&ufshc {
++	status = "okay";
++};
++
++&usb2_host {
++	status = "okay";
++
++};
++
++&usb2_phy {
++	status = "okay";
++};
++
++&usb3b_u2phy {
++	status = "okay";
++};
++
++&usb3b {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	reset-on-resume;
++	/* wakeup-source; */
++	status = "okay";
++
++	/* VL817 USB2.0 hub (4 ports) */
++	hub_2_0: hub@1 {
++		compatible = "usb2109,2817";
++		reg = <1>;
++		peer-hub = <&hub_3_0>;
++	};
++
++	/* VL817 USB3.0 hub (4 ports) */
++	hub_3_0: hub@2 {
++		compatible = "usb2109,817";
++		reg = <2>;
++		peer-hub = <&hub_2_0>;
++	};
++};
+diff --git a/arch/riscv/boot/dts/spacemit/k3-com260.dtsi b/arch/riscv/boot/dts/spacemit/k3-com260.dtsi
+index 37627963a649..08559be60bbc 100644
+--- a/arch/riscv/boot/dts/spacemit/k3-com260.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k3-com260.dtsi
+@@ -17,6 +17,14 @@ memory@100000000 {
+ 		reg = <0x1 0x00000000 0x4 0x00000000>;
+ 	};
+ 
++	reg_aux_vcc3v3: regulator-aux-vcc3v3 {
++		compatible = "regulator-fixed";
++		regulator-name = "AUX_VCC3V3";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
+ 	reg_5v_sys: regulator-5v-sys {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "P5V0_SYS";
+@@ -197,6 +205,31 @@ dldo7: dldo7 {
+ 	};
+ };
+ 
++&pinctrl {
++	pcie0_1_cfg {
++		pcie0-0-pins {
++			pinmux = <K3_PADCONF(79, 5)>,	/* pcie0 perst */
++				<K3_PADCONF(81, 5)>;	/* pcie0 clkreq */
++
++			bias-pull-up;			/* normal bias disable */
++			drive-strength = <38>;		/* DS8 */
++			power-source = <3300>;
++		};
++	};
++
++	pcie4_0_cfg {
++		pcie4-0-pins {
++			pinmux = <K3_PADCONF(76, 5)>,	/* pcie4 perst */
++				<K3_PADCONF(80, 5)>,	/* pcie4 wake */
++				<K3_PADCONF(78, 5)>;	/* pcie4 clkreq */
++
++			bias-pull-up;			/* normal bias disable */
++			drive-strength = <38>;		/* DS8 */
++			power-source = <3300>;
++		};
++	};
++};
++
+ &eth1 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&gmac1_rgmii_0_cfg>, <&gmac1_phy_0_cfg>;
+diff --git a/arch/riscv/boot/dts/spacemit/k3-deepcomputing-fml13v05.dts b/arch/riscv/boot/dts/spacemit/k3-deepcomputing-fml13v05.dts
+index b5d5112de358..4e309a198b77 100644
+--- a/arch/riscv/boot/dts/spacemit/k3-deepcomputing-fml13v05.dts
++++ b/arch/riscv/boot/dts/spacemit/k3-deepcomputing-fml13v05.dts
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2026 DeepComputing (HK) Limited
+  */
++#include <dt-bindings/gpio/gpio.h>
+ 
+ #include "k3.dtsi"
+ #include "k3-pinctrl.dtsi"
+@@ -22,6 +23,209 @@ memory@100000000 {
+ 		device_type = "memory";
+ 		reg = <0x1 0x00000000 0x4 0x00000000>;
+ 	};
++
++	reg_aux_vcc3v3: regulator-aux-vcc3v3 {
++		compatible = "regulator-fixed";
++		regulator-name = "AUX_VCC3V3";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
++	reg_aux_vcc5v: regulator-aux-vcc5v {
++		compatible = "regulator-fixed";
++		regulator-name = "AUX_VCC5V";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		regulator-always-on;
++	};
++};
++
++&i2c8 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c8_cfg>;
++	status = "okay";
++
++	p1@41 {
++		compatible = "spacemit,p1";
++		reg = <0x41>;
++		interrupts = <64 IRQ_TYPE_LEVEL_HIGH>;
++		vin1-supply = <&reg_aux_vcc5v>;
++		vin2-supply = <&reg_aux_vcc5v>;
++		vin3-supply = <&reg_aux_vcc5v>;
++		vin4-supply = <&reg_aux_vcc5v>;
++		vin5-supply = <&reg_aux_vcc5v>;
++		vin6-supply = <&reg_aux_vcc5v>;
++		aldoin-supply = <&reg_aux_vcc5v>;
++		dldoin1-supply = <&buck4>;
++		dldoin2-supply = <&buck4>;
++
++		regulators {
++			buck1: buck1 {
++				regulator-min-microvolt = <1050000>;
++				regulator-max-microvolt = <1050000>;
++				regulator-ramp-delay = <5000>;
++				regulator-always-on;
++			};
++
++			buck2: buck2 {
++				regulator-min-microvolt = <1050000>;
++				regulator-max-microvolt = <1050000>;
++				regulator-ramp-delay = <5000>;
++				regulator-always-on;
++			};
++
++			buck3: buck3 {
++				regulator-min-microvolt = <800000>;
++				regulator-max-microvolt = <800000>;
++				regulator-ramp-delay = <5000>;
++				regulator-always-on;
++			};
++
++			buck4: buck4 {
++				regulator-min-microvolt = <2100000>;
++				regulator-max-microvolt = <2100000>;
++				regulator-ramp-delay = <5000>;
++				regulator-always-on;
++			};
++
++			buck5: buck5 {
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-ramp-delay = <5000>;
++				regulator-always-on;
++			};
++
++			buck6: buck6 {
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <500000>;
++				regulator-ramp-delay = <5000>;
++				regulator-always-on;
++			};
++
++			aldo1: aldo1 {
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			aldo2: aldo2 {
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			aldo3: aldo3 {
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <3400000>;
++			};
++
++			aldo4: aldo4 {
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			dldo1: dldo1 {
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <1200000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			dldo2: dldo2 {
++				regulator-min-microvolt = <900000>;
++				regulator-max-microvolt = <900000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			dldo3: dldo3 {
++				regulator-min-microvolt = <800000>;
++				regulator-max-microvolt = <800000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			dldo4: dldo4 {
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-boot-on;
++			};
++
++			dldo5: dldo5 {
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			dldo6: dldo6 {
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			dldo7: dldo7 {
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++		};
++	};
++};
++
++&combophy {
++	spacemit,apmu = <&syscon_apmu 0x17>;
++	status = "okay";
++};
++
++&sdhci0 {
++	pinctrl-names = "default","uhs";
++	pinctrl-0 = <&mmc1_cfg>;
++	pinctrl-1 = <&mmc1_uhs_cfg>;
++	bus-width = <4>;
++	cd-gpios = <&gpio K3_GPIO(88) GPIO_ACTIVE_LOW>;
++	no-mmc;
++	no-sdio;
++	disable-wp;
++	cap-sd-highspeed;
++	vmmc-supply = <&aldo4>;
++	vqmmc-supply = <&aldo1>;
++	sd-uhs-sdr25;
++	sd-uhs-sdr50;
++	sd-uhs-sdr104;
++	status = "okay";
++};
++
++&pcie0_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie0_0_cfg>;
++	num-lanes = <4>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 0 PHY_TYPE_PCIE>,
++		       <&combophy 1 PHY_TYPE_PCIE>;
++	};
++};
++
++&pcie4_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie4_0_cfg>;
++	num-lanes = <1>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 5 PHY_TYPE_PCIE>;
++	};
+ };
+ 
+ &uart0 {
+@@ -29,3 +233,47 @@ &uart0 {
+ 	pinctrl-0 = <&uart0_0_cfg>;
+ 	status = "okay";
+ };
++
++&ufshc {
++	status = "okay";
++};
++
++&usb2_host {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++
++	hub@1 {
++		compatible = "usb5e3,608";
++		reg = <1>;
++		vdd-supply = <&reg_aux_vcc3v3>;
++	};
++};
++
++&usb2_phy {
++	status = "okay";
++};
++
++&usb3b_u2phy {
++	status = "okay";
++};
++
++&usb3b {
++	status = "okay";
++};
++
++&usb3c_u2phy {
++	status = "okay";
++};
++
++&usb3c {
++	status = "okay";
++};
++
++&usb3d_u2phy {
++	status = "okay";
++};
++
++&usb3d {
++	status = "okay";
++};
+diff --git a/arch/riscv/boot/dts/spacemit/k3-pico-itx.dts b/arch/riscv/boot/dts/spacemit/k3-pico-itx.dts
+index b084a35aa00e..1540bb1c3a38 100644
+--- a/arch/riscv/boot/dts/spacemit/k3-pico-itx.dts
++++ b/arch/riscv/boot/dts/spacemit/k3-pico-itx.dts
+@@ -301,12 +301,54 @@ uboot@210000 {
+ 	};
+ };
+ 
++&pcie0_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie0_0_cfg>;
++	num-lanes = <4>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 0 PHY_TYPE_PCIE>,
++		       <&combophy 1 PHY_TYPE_PCIE>;
++	};
++};
++
++&pcie2_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie2_0_cfg>;
++	num-lanes = <2>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 2 PHY_TYPE_PCIE>,
++		       <&combophy 3 PHY_TYPE_PCIE>;
++	};
++};
++
++&pcie4_rc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pcie4_0_cfg>;
++	num-lanes = <1>;
++	status = "okay";
++
++	pcie@0 {
++		vpcie3v3-supply = <&reg_aux_vcc3v3>;
++		phys = <&combophy 5 PHY_TYPE_PCIE>;
++	};
++};
++
+ &uart0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&uart0_0_cfg>;
+ 	status = "okay";
+ };
+ 
++&ufshc {
++       status = "okay";
++};
++
+ &usb2_host {
+ 	#address-cells = <1>;
+ 	#size-cells = <0>;
+diff --git a/arch/riscv/boot/dts/spacemit/k3-pinctrl.dtsi b/arch/riscv/boot/dts/spacemit/k3-pinctrl.dtsi
+index 6482d24be139..c788c2782c12 100644
+--- a/arch/riscv/boot/dts/spacemit/k3-pinctrl.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k3-pinctrl.dtsi
+@@ -734,6 +734,51 @@ uart0-0-pins {
+ 		};
+ 	};
+ 
++	pcie0_0_cfg: pcie0-0-cfg {
++		pcie0-0-pins {
++			pinmux = <K3_PADCONF(79, 5)>,   /* pcie0 perst */
++				 <K3_PADCONF(81, 5)>;	/* pcie0 clkreq */
++
++			bias-pull-up = <1>;
++			drive-strength = <33>;
++			power-source = <1800>;
++		};
++	};
++
++	pcie2_0_cfg: pcie2-0-cfg {
++		pcie2-0-pins {
++			pinmux = <K3_PADCONF(25, 4)>,	/* pcie2 perst */
++				 <K3_PADCONF(27, 4)>;	/* pcie2 clkreq */
++
++			drive-strength = <38>;
++			power-source = <3300>;
++		};
++	};
++
++	pcie3_0_cfg: pcie3-0-cfg  {
++		pcie3-0-pins {
++			pinmux = <K3_PADCONF(3, 4)>,	/* pcie3 perst */
++				 <K3_PADCONF(5, 4)>;	/* pcie3 clkreq */
++
++			bias-pull-up;			/* normal bias disable */
++			drive-strength = <38>;		/* DS8 */
++			power-source = <3300>;
++		};
++	};
++
++
++	pcie4_0_cfg: pcie4-0-cfg {
++		pcie4-0-pins {
++			pinmux = <K3_PADCONF(76, 5)>,	/* pcie4 perst */
++				 <K3_PADCONF(77, 5)>,	/* pcie4 wake */
++				 <K3_PADCONF(78, 5)>;	/* pcie4 clkreq */
++
++			bias-pull-up = <1>;
++			drive-strength = <33>;
++			power-source = <1800>;
++		};
++	};
++
+ 	mmc1_cfg: mmc1-cfg {
+ 		mmc1-data-cmd-pins {
+ 			pinmux = <K3_PADCONF(132, 0)>,	/* mmc1 dat3 */
+diff --git a/arch/riscv/boot/dts/spacemit/k3.dtsi b/arch/riscv/boot/dts/spacemit/k3.dtsi
+index c3f2dce0969c..41f7741b5475 100644
+--- a/arch/riscv/boot/dts/spacemit/k3.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k3.dtsi
+@@ -441,6 +441,268 @@ soc: soc {
+ 		dma-noncoherent;
+ 		ranges;
+ 
++		pcie0_rc: pcie@80000000 {
++			compatible = "spacemit,k3-pcie";
++			reg = <0x0 0x80000000 0x0 0x00001000>,
++			      <0x0 0x80300000 0x0 0x00003f20>,
++			      <0x11 0x00000000 0x0 0x00010000>,
++			      <0x0 0x82900000 0x0 0x00001000>,
++			      <0x0 0x80100000 0x0 0x00001000>;
++			reg-names = "dbi", "atu", "config", "link", "dbi2";
++			device_type = "pci";
++			#address-cells = <3>;
++			#size-cells = <2>;
++			clocks = <&syscon_apmu CLK_APMU_PCIE_PORTA_DBI>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTA_MSTE>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTA_SLV>;
++			clock-names = "dbi", "mstr", "slv";
++			msi-parent = <&simsic>;
++			ranges = <0x01000000 0x00 0x00010000 0x11 0x00010000 0x0 0x00100000>,
++				 <0x02000000 0x0 0x00110000 0x11 0x00110000 0x0 0x7fef0000>,
++				 <0x43000000 0x18 0x00000000 0x18 0x00000000 0x1 0x00000000>;
++			resets = <&syscon_apmu RESET_APMU_PCIE_A_DBI>,
++				 <&syscon_apmu RESET_APMU_PCIE_A_MASTER>,
++				 <&syscon_apmu RESET_APMU_PCIE_A_SLAVE>;
++			reset-names = "dbi", "mstr", "slv";
++			max-link-speed = <3>;
++			linux,pci-domain = <0>;
++			spacemit,apmu = <&syscon_apmu 0x1f0>;
++			status = "disabled";
++
++			pcie0_port: pcie@0 {
++				device_type = "pci";
++				compatible = "pciclass,0604";
++				reg = <0x0 0x0 0x0 0x0 0x0>;
++				bus-range = <0x01 0xff>;
++				#address-cells = <3>;
++				#size-cells = <2>;
++				ranges;
++			};
++		};
++
++		pcie1_rc: pcie@80400000 {
++			compatible = "spacemit,k3-pcie";
++			reg = <0x0 0x80400000 0x0 0x00001000>,
++			      <0x0 0x80700000 0x0 0x00003f20>,
++			      <0x11 0x80000000 0x0 0x00010000>,
++			      <0x0 0x82c00000 0x0 0x00001000>,
++			      <0x0 0x80500000 0x0 0x00001000>;
++			reg-names = "dbi", "atu", "config", "link", "dbi2";
++			device_type = "pci";
++			#address-cells = <3>;
++			#size-cells = <2>;
++			clocks = <&syscon_apmu CLK_APMU_PCIE_PORTB_DBI>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTB_MSTE>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTB_SLV>;
++			clock-names = "dbi", "mstr", "slv";
++			msi-parent = <&simsic>;
++			ranges = <0x01000000 0x0 0x00010000 0x11 0x80010000 0x0 0x00100000>,
++				 <0x02000000 0x0 0x80110000 0x11 0x80110000 0x0 0x7fef0000>,
++				 <0x43000000 0x16 0x00000000 0x16 0x00000000 0x1 0x00000000>;
++			resets = <&syscon_apmu RESET_APMU_PCIE_B_DBI>,
++				 <&syscon_apmu RESET_APMU_PCIE_B_MASTER>,
++				 <&syscon_apmu RESET_APMU_PCIE_B_SLAVE>;
++			reset-names = "dbi", "mstr", "slv";
++			max-link-speed = <3>;
++			linux,pci-domain = <1>;
++			spacemit,apmu = <&syscon_apmu 0x1d0>;
++			status = "disabled";
++
++			pcie1_port: pcie@0 {
++				device_type = "pci";
++				compatible = "pciclass,0604";
++				reg = <0x0 0x0 0x0 0x0 0x0>;
++				bus-range = <0x01 0xff>;
++				#address-cells = <3>;
++				#size-cells = <2>;
++				ranges;
++			};
++		};
++
++		pcie2_rc: pcie@80800000 {
++			compatible = "spacemit,k3-pcie";
++			reg = <0x0 0x80800000 0x0 0x00001000>,
++			      <0x0 0x80b00000 0x0 0x00003f20>,
++			      <0x12 0x00000000 0x0 0x00010000>,
++			      <0x0 0x82d00000 0x0 0x00001000>,
++			      <0x0 0x80900000 0x0 0x00001000>;
++			reg-names = "dbi", "atu", "config", "link", "dbi2";
++			device_type = "pci";
++			#address-cells = <3>;
++			#size-cells = <2>;
++			clocks = <&syscon_apmu CLK_APMU_PCIE_PORTC_DBI>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTC_MSTE>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTC_SLV>;
++			clock-names = "dbi", "mstr", "slv";
++			msi-parent = <&simsic>;
++			ranges = <0x01000000 0x00 0x00000000 0x12 0x00010000 0x0 0x00100000>,
++				 <0x02000000 0x0 0x00110000 0x12 0x00110000 0x0 0x7fef0000>,
++				 <0x43000000 0x15 0x00000000 0x15 0x00000000 0x1 0x00000000>;
++			resets = <&syscon_apmu RESET_APMU_PCIE_C_DBI>,
++				 <&syscon_apmu RESET_APMU_PCIE_C_MASTER>,
++				 <&syscon_apmu RESET_APMU_PCIE_C_SLAVE>;
++			reset-names = "dbi", "mstr", "slv";
++			linux,pci-domain = <2>;
++			max-link-speed = <3>;
++			spacemit,apmu = <&syscon_apmu 0x1c8>;
++			status = "disabled";
++
++			pcie2_port: pcie@0 {
++				device_type = "pci";
++				compatible = "pciclass,0604";
++				reg = <0x0 0x0 0x0 0x0 0x0>;
++				bus-range = <0x01 0xff>;
++				#address-cells = <3>;
++				#size-cells = <2>;
++				ranges;
++			};
++		};
++
++		pcie3_rc: pcie@80c00000 {
++			compatible = "spacemit,k3-pcie";
++			reg = <0x0 0x80c00000 0x0 0x00001000>,
++			      <0x0 0x80f00000 0x0 0x00003f20>,
++			      <0x12 0x80000000 0x0 0x00010000>,
++			      <0x0 0x82a00000 0x0 0x00001000>,
++			      <0x0 0x80d00000 0x0 0x00001000>;
++			reg-names = "dbi", "atu", "config", "link", "dbi2";
++			device_type = "pci";
++			#address-cells = <3>;
++			#size-cells = <2>;
++			clocks = <&syscon_apmu CLK_APMU_PCIE_PORTD_DBI>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTD_MSTE>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTD_SLV>;
++			clock-names = "dbi", "mstr", "slv";
++			msi-parent = <&simsic>;
++			ranges = <0x01000000 0x0 0x00010000 0x12 0x80010000 0x0 0x100000>,
++				 <0x02000000 0x0 0x80110000 0x12 0x80110000 0x0 0x3fef0000>,
++				 <0x43000000 0x14 0x00000000 0x14 0x00000000 0x1 0x00000000>;
++			resets = <&syscon_apmu RESET_APMU_PCIE_D_DBI>,
++				 <&syscon_apmu RESET_APMU_PCIE_D_MASTER>,
++				 <&syscon_apmu RESET_APMU_PCIE_D_SLAVE>;
++			reset-names = "dbi", "mstr", "slv";
++			linux,pci-domain = <3>;
++			bus-range = <0x00 0xff>;
++			max-link-speed = <3>;
++			spacemit,apmu = <&syscon_apmu 0x1e0>;
++			status = "disabled";
++
++			pcie3_port: pcie@0 {
++				device_type = "pci";
++				compatible = "pciclass,0604";
++				reg = <0x0 0x0 0x0 0x0 0x0>;
++				#address-cells = <3>;
++				#size-cells = <2>;
++				ranges;
++			};
++		};
++
++		pcie4_rc: pcie@81000000 {
++			compatible = "spacemit,k3-pcie";
++			reg = <0x0 0x81000000 0x0 0x00001000>,
++			      <0x0 0x81300000 0x0 0x00003f20>,
++			      <0x12 0xc0000000 0x0 0x00010000>,
++			      <0x0 0x82b00000 0x0 0x00001000>,
++			      <0x0 0x81100000 0x0 0x00001000>;
++			reg-names = "dbi", "atu", "config", "link", "dbi2";
++			device_type = "pci";
++			#address-cells = <3>;
++			#size-cells = <2>;
++			clocks = <&syscon_apmu CLK_APMU_PCIE_PORTE_DBI>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTE_MSTE>,
++				 <&syscon_apmu CLK_APMU_PCIE_PORTE_SLV>;
++			clock-names = "dbi", "mstr", "slv";
++			msi-parent = <&simsic>;
++			ranges = <0x01000000 0x0 0x00000000 0x12 0xc0010000 0x0 0x100000>,
++				 <0x02000000 0x0 0xc0110000 0x12 0xc0110000 0x0 0x3fef0000>,
++				 <0x43000000 0x13 0x00000000 0x13 0x00000000 0x1 0x00000000>;
++			resets = <&syscon_apmu RESET_APMU_PCIE_E_DBI>,
++				 <&syscon_apmu RESET_APMU_PCIE_E_MASTER>,
++				 <&syscon_apmu RESET_APMU_PCIE_E_SLAVE>;
++			reset-names = "dbi", "mstr", "slv";
++			linux,pci-domain = <4>;
++			max-link-speed = <3>;
++			spacemit,apmu = <&syscon_apmu 0x1e8>;
++			status = "disabled";
++
++			pcie4_port: pcie@0 {
++				device_type = "pci";
++				compatible = "pciclass,0604";
++				reg = <0x0 0x0 0x0 0x0 0x0>;
++				bus-range = <0x01 0xff>;
++				#address-cells = <3>;
++				#size-cells = <2>;
++				ranges;
++			};
++		};
++
++		usb3b: usb@81400000 {
++			compatible = "spacemit,k3-dwc3";
++			reg = <0x0 0x81400000 0x0 0x10000>;
++			interrupts = <125 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-parent = <&saplic>;
++			clocks = <&syscon_apmu CLK_APMU_USB3_PORTB_BUS>;
++			clock-names = "usbdrd30";
++			resets = <&syscon_apmu RESET_APMU_USB3_B_AHB>,
++				<&syscon_apmu RESET_APMU_USB3_B_VCC>,
++				<&syscon_apmu RESET_APMU_USB3_B_PHY>;
++			reset-names = "ahb", "vcc", "phy";
++			phys = <&usb3b_u2phy>,
++				<&combophy 2 PHY_TYPE_USB3>;
++			phy-names = "usb2-phy", "usb3-phy";
++			phy_type = "utmi";
++			snps,dis_enblslpm_quirk;
++			snps,dis_u2_susphy_quirk;
++			snps,dis_u3_susphy_quirk;
++			snps,dis-del-phy-power-chg-quirk;
++			snps,dis-tx-ipgap-linecheck-quirk;
++			snps,parkmode-disable-ss-quirk;
++			dr_mode = "host";
++			status = "disabled";
++		};
++
++		usb3b_u2phy: phy@81500000 {
++			compatible = "spacemit,k3-usb2-phy";
++			reg = <0x0 0x81500000 0x0 0x200>;
++			clocks = <&syscon_apmu CLK_APMU_USB2_BUS>;
++			#phy-cells = <0>;
++			status = "disabled";
++		};
++
++               usb3c: usb@81700000 {
++			compatible = "spacemit,k3-dwc3";
++			reg = <0x0 0x81700000 0x0 0x10000>;
++			interrupts = <148 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "dwc3", "wakeup";
++			interrupt-parent = <&saplic>;
++			clocks = <&syscon_apmu CLK_APMU_USB3_PORTC_BUS>;
++			clock-names = "usbdrd30";
++			resets = <&syscon_apmu RESET_APMU_USB3_C_AHB>,
++				<&syscon_apmu RESET_APMU_USB3_C_VCC>,
++				<&syscon_apmu RESET_APMU_USB3_C_PHY>;
++			reset-names = "ahb", "vcc", "phy";
++			phys = <&usb3c_u2phy>,
++				<&combophy 3 PHY_TYPE_USB3>;
++			phy-names = "usb2-phy", "usb3-phy";
++			phy_type = "utmi";
++			snps,dis_enblslpm_quirk;
++			snps,dis_u2_susphy_quirk;
++			snps,dis_u3_susphy_quirk;
++			snps,dis-del-phy-power-chg-quirk;
++			snps,dis-tx-ipgap-linecheck-quirk;
++			snps,parkmode-disable-ss-quirk;
++			dr_mode = "host";
++			status = "disabled";
++		};
++
++		usb3c_u2phy: phy@81800000 {
++			compatible = "spacemit,k3-usb2-phy";
++			reg = <0x0 0x81800000 0x0 0x200>;
++			clocks = <&syscon_apmu CLK_APMU_USB2_BUS>;
++			#phy-cells = <0>;
++			status = "disabled";
++		};
++
+ 		usb3d: usb@81a00000 {
+ 			compatible = "spacemit,k3-dwc3";
+ 			reg = <0x0 0x81a00000 0x0 0x10000>;
+@@ -1305,5 +1567,18 @@ maplic: interrupt-controller@f1800000 {
+ 			riscv,num-sources = <512>;
+ 			status = "reserved";
+ 		};
++
++		ufshc: ufshc@c0e00000 {
++			compatible = "spacemit,k3-ufshc";
++			reg = <0x0 0xc0e00000 0x0 0x40000>;
++			clocks = <&syscon_apmu CLK_APMU_UFS_ACLK>,
++				 <&syscon_apmu CLK_APMU_UFS_REFCLK>;
++			clock-names = "aclk", "ref_clk";
++			resets = <&syscon_apmu RESET_APMU_UFS_ACLK>;
++			interrupts = <135 IRQ_TYPE_LEVEL_HIGH>;
++			freq-table-hz = <491520000 491520000 19200000 19200000>;
++			lanes-per-direction = <2>;
++			status = "disabled";
++		};
+ 	};
+ };
+diff --git a/drivers/pci/controller/dwc/Kconfig b/drivers/pci/controller/dwc/Kconfig
+index dcfbe7e229fd..f9c27165260e 100644
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -443,7 +443,7 @@ config PCIE_SOPHGO_DW
+ 	  Sophgo SoCs.
+ 
+ config PCIE_SPACEMIT_K1
+-	tristate "SpacemiT K1 PCIe controller (host mode)"
++	tristate "SpacemiT PCIe controller (host mode)"
+ 	depends on ARCH_SPACEMIT || COMPILE_TEST
+ 	depends on HAS_IOMEM
+ 	select PCIE_DW_HOST
+@@ -451,7 +451,7 @@ config PCIE_SPACEMIT_K1
+ 	default ARCH_SPACEMIT
+ 	help
+ 	  Enables support for the DesignWare based PCIe controller in
+-	  the SpacemiT K1 SoC operating in host mode.  Three controllers
++	  the SpacemiT SoC operating in host mode. Three controllers
+ 	  are available on the K1 SoC; the first of these shares a PHY
+ 	  with a USB 3.0 host controller (one or the other can be used).
+ 
+diff --git a/drivers/pci/controller/dwc/pcie-spacemit-k1.c b/drivers/pci/controller/dwc/pcie-spacemit-k1.c
+index 0564c46e2f48..6b12f10dca4c 100644
+--- a/drivers/pci/controller/dwc/pcie-spacemit-k1.c
++++ b/drivers/pci/controller/dwc/pcie-spacemit-k1.c
+@@ -20,6 +20,10 @@
+ 
+ #include "pcie-designware.h"
+ 
++#define PCI_VENDOR_ID_SPACEMIT		0x201f
++#define PCI_DEVICE_ID_SPACEMIT_K1	0x0001
++#define PCI_DEVICE_ID_SPACEMIT_K3	0x0002
++
+ /* Offsets and field definitions for link management registers */
+ #define K1_PHY_AHB_IRQ_EN			0x0000
+ #define PCIE_INTERRUPT_EN		BIT(0)
+@@ -28,8 +32,18 @@
+ #define SMLH_LINK_UP			BIT(1)
+ #define RDLH_LINK_UP			BIT(12)
+ 
++#define INTR_STATUS				0x0010
++
+ #define INTR_ENABLE				0x0014
+ #define MSI_CTRL_INT			BIT(11)
++#define RDLH_LINK_UP_INT		BIT(20)
++
++#define K3_PHY_AHB_IRQSTATUS_INTX		0x0008
++
++#define K3_ADDR_INTR_STATUS1			0x0018
++
++#define K3_CACHE_MSTR_AWCACHE_MODE	GENMASK(14, 11)
++#define K3_CACHE_MSTR_AWCACHE_BEHAVIOR	0xf
+ 
+ /* Some controls require APMU regmap access */
+ #define SYSCON_APMU			"spacemit,apmu"
+@@ -44,10 +58,25 @@
+ 
+ #define PCIE_CONTROL_LOGIC			0x0004
+ #define PCIE_SOFT_RESET			BIT(0)
++#define PCIE_PERSTN_OE			BIT(24)
++#define PCIE_PERSTN_OUT			BIT(25)
++#define PCIE_IGNORE_PERSTN		BIT(31)
++
++struct k1_pcie;
++
++struct k1_pcie_device_data {
++	const struct dw_pcie_host_ops *host_ops;
++	const struct dw_pcie_ops *ops;
++	int (*parse_port)(struct k1_pcie *k1);
++	unsigned int max_phy_count;
++	unsigned int device_id;
++};
+ 
+ struct k1_pcie {
+ 	struct dw_pcie pci;
+-	struct phy *phy;
++	const struct k1_pcie_device_data *data;
++	struct phy **phy;
++	unsigned int phy_count;
+ 	void __iomem *link;
+ 	struct regmap *pmu;	/* Errors ignored; MMIO-backed regmap */
+ 	u32 pmu_off;
+@@ -106,6 +135,54 @@ static void k1_pcie_disable_resources(struct k1_pcie *k1)
+ 	clk_bulk_disable_unprepare(ARRAY_SIZE(pci->app_clks), pci->app_clks);
+ }
+ 
++static int k1_pcie_get_phy_handle(struct k1_pcie *k1, struct device_node *node)
++{
++	const struct k1_pcie_device_data *data = k1->data;
++	struct device *dev = k1->pci.dev;
++	unsigned int i;
++
++	k1->phy = devm_kmalloc_array(dev, data->max_phy_count,
++				     sizeof(*k1->phy), GFP_KERNEL);
++	if (!k1->phy)
++		return -ENOMEM;
++
++	for (i = 0; i < data->max_phy_count; i++) {
++		k1->phy[i] = devm_of_phy_get_by_index(dev, node, i);
++		if (IS_ERR(k1->phy[i])) {
++			if (PTR_ERR(k1->phy[i]) == -ENODEV)
++				break;
++
++			return PTR_ERR(k1->phy[i]);
++		}
++	}
++
++	k1->phy_count = i;
++	if (k1->phy_count == 0)
++		return -EINVAL;
++
++	return 0;
++}
++
++static int k1_pcie_enable_phy(struct k1_pcie *k1)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < k1->phy_count; i++) {
++		ret = phy_init(k1->phy[i]);
++		if (ret)
++			goto err_phy;
++	}
++
++	return 0;
++
++err_phy:
++	while (i--)
++		phy_exit(k1->phy[i]);
++
++	return ret;
++}
++
+ /* FIXME: Disable ASPM L1 to avoid errors reported on some NVMe drives */
+ static void k1_pcie_disable_aspm_l1(struct k1_pcie *k1)
+ {
+@@ -123,6 +200,16 @@ static void k1_pcie_disable_aspm_l1(struct k1_pcie *k1)
+ 	dw_pcie_dbi_ro_wr_dis(pci);
+ }
+ 
++static void k1_pcie_set_device_id(struct k1_pcie *k1)
++{
++	struct dw_pcie *pci = &k1->pci;
++
++	dw_pcie_dbi_ro_wr_en(pci);
++	dw_pcie_writew_dbi(pci, PCI_VENDOR_ID, PCI_VENDOR_ID_SPACEMIT);
++	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID, k1->data->device_id);
++	dw_pcie_dbi_ro_wr_dis(pci);
++}
++
+ static int k1_pcie_init(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+@@ -138,10 +225,7 @@ static int k1_pcie_init(struct dw_pcie_rp *pp)
+ 		return ret;
+ 
+ 	/* Set the PCI vendor and device ID */
+-	dw_pcie_dbi_ro_wr_en(pci);
+-	dw_pcie_writew_dbi(pci, PCI_VENDOR_ID, PCI_VENDOR_ID_SPACEMIT);
+-	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID, PCI_DEVICE_ID_SPACEMIT_K1);
+-	dw_pcie_dbi_ro_wr_dis(pci);
++	k1_pcie_set_device_id(k1);
+ 
+ 	/*
+ 	 * Start by asserting fundamental reset (drive PERST# low).  The
+@@ -161,7 +245,7 @@ static int k1_pcie_init(struct dw_pcie_rp *pp)
+ 	 */
+ 	regmap_set_bits(k1->pmu, reset_ctrl, DEVICE_TYPE_RC | PCIE_AUX_PWR_DET);
+ 
+-	ret = phy_init(k1->phy);
++	ret = k1_pcie_enable_phy(k1);
+ 	if (ret) {
+ 		k1_pcie_disable_resources(k1);
+ 
+@@ -181,12 +265,14 @@ static void k1_pcie_deinit(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct k1_pcie *k1 = to_k1_pcie(pci);
++	int i;
+ 
+ 	/* Assert fundamental reset (drive PERST# low) */
+ 	regmap_set_bits(k1->pmu, k1->pmu_off + PCIE_CLK_RESET_CONTROL,
+ 			PCIE_RC_PERST);
+ 
+-	phy_exit(k1->phy);
++	for (i = 0; i < k1->phy_count; i++)
++		phy_exit(k1->phy[i]);
+ 
+ 	k1_pcie_disable_resources(k1);
+ }
+@@ -253,35 +339,140 @@ static int k1_pcie_parse_port(struct k1_pcie *k1)
+ {
+ 	struct device *dev = k1->pci.dev;
+ 	struct device_node *root_port;
+-	struct phy *phy;
++	int ret;
+ 
+ 	/* We assume only one root port */
+ 	root_port = of_get_next_available_child(dev_of_node(dev), NULL);
+ 	if (!root_port)
+ 		return -EINVAL;
+ 
+-	phy = devm_of_phy_get(dev, root_port, NULL);
++	ret = k1_pcie_get_phy_handle(k1, root_port);
+ 
+ 	of_node_put(root_port);
+ 
+-	if (IS_ERR(phy))
+-		return PTR_ERR(phy);
++	return ret;
++}
+ 
+-	k1->phy = phy;
++static int k3_pcie_init(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct k1_pcie *k1 = to_k1_pcie(pci);
++	u32 reset_ctrl = k1->pmu_off + PCIE_CLK_RESET_CONTROL;
++	u32 val;
++	int ret;
++
++	regmap_clear_bits(k1->pmu, reset_ctrl, LTSSM_EN);
++
++	k1_pcie_toggle_soft_reset(k1);
++
++	ret = k1_pcie_enable_resources(k1);
++	if (ret)
++		return ret;
++
++	regmap_set_bits(k1->pmu, reset_ctrl, PCIE_AUX_PWR_DET);
++	regmap_clear_bits(k1->pmu, reset_ctrl, APP_HOLD_PHY_RST);
++
++	ret = k1_pcie_enable_phy(k1);
++	if (ret) {
++		k1_pcie_disable_resources(k1);
++		return ret;
++	}
++
++	/* K3: Set IGNORE_PERSTN and drive PERSTN_OE high (assert reset) */
++	regmap_set_bits(k1->pmu, k1->pmu_off + PCIE_CONTROL_LOGIC,
++			PCIE_IGNORE_PERSTN | PCIE_PERSTN_OE | PCIE_PERSTN_OUT);
++	usleep_range(1000, 2000);
++	regmap_clear_bits(k1->pmu, k1->pmu_off + PCIE_CONTROL_LOGIC, PCIE_PERSTN_OUT);
++
++	msleep(PCIE_T_PVPERL_MS);
++
++	/*
++	 * Put the controller in root complex mode, and indicate that
++	 * Vaux (3.3v) is present.
++	 */
++	regmap_set_bits(k1->pmu, k1->pmu_off + PCIE_CONTROL_LOGIC,
++			PCIE_PERSTN_OUT | PCIE_PERSTN_OE);
++
++	val = dw_pcie_readl_dbi(pci, GEN3_EQ_CONTROL_OFF);
++	val = u32_replace_bits(val, BIT(7),
++			       GEN3_EQ_CONTROL_OFF_PSET_REQ_VEC);
++	dw_pcie_writel_dbi(pci, GEN3_EQ_CONTROL_OFF, val);
++
++	k1_pcie_set_device_id(k1);
++
++	/* Finally, as a workaround, disable ASPM L1 */
++	k1_pcie_disable_aspm_l1(k1);
++
++	return 0;
++}
++
++static int k3_pcie_msi_host_init(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	u32 val;
++
++	dw_pcie_dbi_ro_wr_en(pci);
++
++	val = dw_pcie_readl_dbi(pci, COHERENCY_CONTROL_3_OFF);
++	val = u32_replace_bits(val, K3_CACHE_MSTR_AWCACHE_BEHAVIOR,
++			       K3_CACHE_MSTR_AWCACHE_MODE);
++	dw_pcie_writel_dbi(pci, COHERENCY_CONTROL_3_OFF, val);
++
++	dw_pcie_dbi_ro_wr_dis(pci);
+ 
+ 	return 0;
+ }
+ 
++static const struct dw_pcie_host_ops k3_pcie_host_ops = {
++	.init		= k3_pcie_init,
++	.deinit		= k1_pcie_deinit,
++	.msi_init	= k3_pcie_msi_host_init,
++};
++
++static const struct dw_pcie_ops k3_pcie_ops = {
++	.link_up	= k1_pcie_link_up,
++	.start_link	= k1_pcie_start_link,
++	.stop_link	= k1_pcie_stop_link,
++};
++
++static void k3_pcie_clear_irq_status(struct k1_pcie *k1,
++				     u32 *status0, u32 *status1, u32 *status2)
++{
++	*status0 = readl_relaxed(k1->link + K3_PHY_AHB_IRQSTATUS_INTX);
++	*status1 = readl_relaxed(k1->link + INTR_STATUS);
++	*status2 = readl_relaxed(k1->link + K3_ADDR_INTR_STATUS1);
++
++	writel_relaxed(*status0, k1->link + K3_PHY_AHB_IRQSTATUS_INTX);
++	writel_relaxed(*status1, k1->link + INTR_STATUS);
++	writel_relaxed(*status2, k1->link + K3_ADDR_INTR_STATUS1);
++}
++
++static int k3_pcie_parse_port(struct k1_pcie *k1)
++{
++	u32 status0, status1, status2;
++
++	k3_pcie_clear_irq_status(k1, &status0, &status1, &status2);
++
++	return k1_pcie_parse_port(k1);
++}
++
+ static int k1_pcie_probe(struct platform_device *pdev)
+ {
++	const struct k1_pcie_device_data *data;
+ 	struct device *dev = &pdev->dev;
+ 	struct k1_pcie *k1;
+ 	int ret;
+ 
++	data = device_get_match_data(dev);
++	if (!data)
++		return -ENODEV;
++
+ 	k1 = devm_kzalloc(dev, sizeof(*k1), GFP_KERNEL);
+ 	if (!k1)
+ 		return -ENOMEM;
+ 
++	k1->data = data;
++
+ 	k1->pmu = syscon_regmap_lookup_by_phandle_args(dev_of_node(dev),
+ 						       SYSCON_APMU, 1,
+ 						       &k1->pmu_off);
+@@ -295,11 +486,11 @@ static int k1_pcie_probe(struct platform_device *pdev)
+ 				     "failed to map \"link\" registers\n");
+ 
+ 	k1->pci.dev = dev;
+-	k1->pci.ops = &k1_pcie_ops;
++	k1->pci.ops = data->ops;
+ 	k1->pci.pp.num_vectors = MAX_MSI_IRQS;
+ 	dw_pcie_cap_set(&k1->pci, REQ_RES);
+ 
+-	k1->pci.pp.ops = &k1_pcie_host_ops;
++	k1->pci.pp.ops = data->host_ops;
+ 
+ 	/* Hold the PHY in reset until we start the link */
+ 	regmap_set_bits(k1->pmu, k1->pmu_off + PCIE_CLK_RESET_CONTROL,
+@@ -316,7 +507,7 @@ static int k1_pcie_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, k1);
+ 
+-	ret = k1_pcie_parse_port(k1);
++	ret = data->parse_port(k1);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to parse root port\n");
+ 
+@@ -334,8 +525,25 @@ static void k1_pcie_remove(struct platform_device *pdev)
+ 	dw_pcie_host_deinit(&k1->pci.pp);
+ }
+ 
++static const struct k1_pcie_device_data k1_pcie_device_data = {
++	.host_ops	= &k1_pcie_host_ops,
++	.ops		= &k1_pcie_ops,
++	.parse_port	= k1_pcie_parse_port,
++	.max_phy_count	= 1,
++	.device_id	= PCI_DEVICE_ID_SPACEMIT_K1,
++};
++
++static const struct k1_pcie_device_data k3_pcie_device_data = {
++	.host_ops	= &k3_pcie_host_ops,
++	.ops		= &k3_pcie_ops,
++	.parse_port	= k3_pcie_parse_port,
++	.max_phy_count	= 6,
++	.device_id	= PCI_DEVICE_ID_SPACEMIT_K3,
++};
++
+ static const struct of_device_id k1_pcie_of_match_table[] = {
+-	{ .compatible = "spacemit,k1-pcie", },
++	{ .compatible = "spacemit,k1-pcie", .data = &k1_pcie_device_data},
++	{ .compatible = "spacemit,k3-pcie", .data = &k3_pcie_device_data},
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, k1_pcie_of_match_table);
+diff --git a/drivers/ufs/host/Kconfig b/drivers/ufs/host/Kconfig
+index ff170c0b6da0..4f53b7f7688f 100644
+--- a/drivers/ufs/host/Kconfig
++++ b/drivers/ufs/host/Kconfig
+@@ -132,6 +132,18 @@ config SCSI_UFS_VARIABLE_SG_ENTRY_SIZE
+ 	bool
+ 	default y if SCSI_UFS_EXYNOS && SCSI_UFS_CRYPTO
+ 
++config SCSI_UFS_SPACEMIT
++	tristate "SpacemiT UFS controller driver"
++	depends on SCSI_UFSHCD_PLATFORM && ARCH_SPACEMIT
++	help
++	  This selects the SpacemiT specific additions to UFSHCD platform driver.
++	  UFS host on SpacemiT needs some vendor specific configuration before
++	  accessing the hardware which includes PHY configuration and vendor
++	  specific registers.
++
++	  Select this if you have UFS controller on SpacemiT chipset.
++	  If unsure, say N.
++
+ config SCSI_UFS_SPRD
+ 	tristate "Unisoc specific hooks to UFS controller platform driver"
+ 	depends on SCSI_UFSHCD_PLATFORM && (ARCH_SPRD || COMPILE_TEST)
+diff --git a/drivers/ufs/host/Makefile b/drivers/ufs/host/Makefile
+index 7d8db67eb23c..a3c447b8fc21 100644
+--- a/drivers/ufs/host/Makefile
++++ b/drivers/ufs/host/Makefile
+@@ -13,6 +13,7 @@ obj-$(CONFIG_SCSI_UFS_HISI) += ufs-hisi.o
+ obj-$(CONFIG_SCSI_UFS_MEDIATEK) += ufs-mediatek.o
+ obj-$(CONFIG_SCSI_UFS_RENESAS) += ufs-renesas.o
+ obj-$(CONFIG_SCSI_UFS_ROCKCHIP) += ufs-rockchip.o
++obj-$(CONFIG_SCSI_UFS_SPACEMIT) += ufs-spacemit.o
+ obj-$(CONFIG_SCSI_UFS_SPRD) += ufs-sprd.o
+ obj-$(CONFIG_SCSI_UFS_TI_J721E) += ti-j721e-ufs.o
+ obj-$(CONFIG_SCSI_UFS_AMD_VERSAL2) += ufs-amd-versal2.o ufshcd-dwc.o
+diff --git a/drivers/ufs/host/ufs-spacemit.c b/drivers/ufs/host/ufs-spacemit.c
+new file mode 100644
+index 000000000000..be475f5566a8
+--- /dev/null
++++ b/drivers/ufs/host/ufs-spacemit.c
+@@ -0,0 +1,931 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) 2026 SpacemiT (Hangzhou) Technology Co. Ltd
++ */
++
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <scsi/scsi_eh.h>
++#include <scsi/scsi_device.h>
++
++#include <ufs/ufshcd.h>
++#include <ufs/ufshci.h>
++#include <ufs/ufs_quirks.h>
++#include <ufs/unipro.h>
++
++#include "ufshcd-pltfrm.h"
++#include "ufs-spacemit.h"
++
++/* PA Layer Gettable and settable M-PHY Specific Attributes */
++#define PA_TXHSG1SYNCLENGTH		0x1552
++#define PA_TXHSG1PREPARELENGTH		0x1553
++#define PA_TXHSG2SYNCLENGTH		0x1554
++#define PA_TXHSG2PREPARELENGTH		0x1555
++#define PA_TXHSG3SYNCLENGTH		0x1556
++#define PA_TXHSG3PREPARELENGTH		0x1557
++#define PA_TXMK2EXTENSION		0x155A
++#define PA_PEERSCRAMBLING		0x155B
++#define PA_TXSKIP			0x155C
++#define PA_TXSKIPPERIOD			0x155D
++#define PA_PEER_TX_LCC_ENABLE		0x155F
++
++#define PA_SCRAMBLING			0x1585
++#define PA_MK2EXTENSIONGUARDBAND	0x15AB
++
++/*special TX/RX Configuration Attributes*/
++#define RX_LS_PRE_LEN_CAP		0x008D
++#define RX_LANE_HB8_BKDOOR_ATTR		0x00F4
++#define RX_PWRM_CLOSURE_LEN_CAP		0x008E
++#define RX_MIN_STALL_CAP		0x0088
++#define RX_LANE_SOF_BKDOOR_ATT		0x00F2
++#define RX_GARBAGE_COUNT_OFFSET		0x00F2
++
++/*special analog reg*/
++#define ANA_EQ_CTRL_REG_ATTR		0x00CD
++#define ANA_HSGEAR_CTRL_ATTR		0x00C1
++
++/*
++ * Keep UFS ACLK at a lower parent rate (409.6MHz) for stable init.
++ * This mirrors the "ufs-low-aclk-freq" change from the other environment.
++ */
++#define UFS_ACLK_LOW_FREQ_HZ		409600000UL
++
++/* PHY register magic values */
++#define MPHY_PU_ALL			0x87f
++#define MPHY_PU_WITH_HB8_RESET		0xb7f
++#define MPHY_DEVICE_RESET_DEASSERT	0x101
++#define MPHY_DEVICE_RESET_ASSERT	0x001
++#define MPHY_PLL_LOCK_BIT		BIT(31)
++#define MPHY_PLL_LOCK_TIMEOUT_US	10000
++
++/* FSM states */
++#define FSM_STATE_HIBERN8		0x1
++#define FSM_STATE_ACTIVE		0x3
++#define FSM_STATE_LS_BURST		0x5
++
++struct ufs_reg_snapshot {
++	u32 reg_utrlba;
++	u32 reg_utrlbau;
++	u32 reg_utrmlba;
++	u32 reg_utrmlbau;
++
++	u32 reg_sys1clk;
++	u32 reg_tx_symbol_clk;
++	u32 reg_retry_timer;
++	u32 reg_pa_link;
++	u32 reg_cfg1;
++};
++
++#define VENDOR_DUMP_BUF_SIZE		2048
++#define VENDOR_MAX_OFFSET		0xE0
++
++static void ufs_spacemit_dump_host_regs(struct ufs_hba *hba)
++{
++	int i, offset;
++	size_t len = 0;
++	u8 *buf;
++	u32 val;
++	u32 host_reg[] = {
++		(UFS_PHY_MNG_BASE + UFS_MPHY_RST_CTRL),
++		(UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL),
++		(UFS_PHY_MNG_BASE + UFS_DEVICE_IO_CTRL),
++		0xFFF,
++	};
++
++	buf = kzalloc(VENDOR_DUMP_BUF_SIZE, GFP_ATOMIC);
++	if (!buf)
++		return;
++
++	len += scnprintf(buf + len, VENDOR_DUMP_BUF_SIZE - len, "vendor specific registers:");
++
++	for (offset = 0xC0, i = 0; offset < VENDOR_MAX_OFFSET; offset += 4, i++) {
++		val = ufshcd_readl(hba, offset);
++		if (i % 4 == 0)
++			len += scnprintf(buf + len, VENDOR_DUMP_BUF_SIZE - len, "\n");
++		len += scnprintf(buf + len, VENDOR_DUMP_BUF_SIZE - len, "    0x%03x: 0x%08x    ",
++				 offset, val);
++	}
++
++	len += scnprintf(buf + len, VENDOR_DUMP_BUF_SIZE - len, "\n    mphy and atop registers:");
++
++	for (i = 0; host_reg[i] != 0xFFF; i++) {
++		val = ufshcd_readl(hba, host_reg[i]);
++		if (i % 4 == 0)
++			len += scnprintf(buf + len, VENDOR_DUMP_BUF_SIZE - len, "\n");
++		len += scnprintf(buf + len, VENDOR_DUMP_BUF_SIZE - len, "    0x%03x: 0x%08x    ",
++				 host_reg[i], val);
++	}
++	len += scnprintf(buf + len, VENDOR_DUMP_BUF_SIZE - len, "\n");
++
++	dev_warn(hba->dev, "%s", buf);
++
++	kfree(buf);
++}
++
++/* M-PHY FSM states */
++#define MPHY_RX_FSM_STATE	0xC1
++#define MPHY_TX_FSM_STATE	0x41
++
++static bool is_fsm_state_valid(u32 state)
++{
++	return (state == FSM_STATE_ACTIVE || state == FSM_STATE_LS_BURST);
++}
++
++static int ufs_spacemit_check_hibern8(struct ufs_hba *hba)
++{
++	u32 tx_fsm_val_0 = 0;
++	u32 tx_fsm_val_1 = 0;
++	int retries = DIV_ROUND_UP(HBRN8_POLL_TOUT_MS * 1000, 100);
++	int err = 0;
++
++	do {
++		err = ufshcd_dme_get(hba,
++				     UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE,
++						     UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)),
++				     &tx_fsm_val_0);
++		err |= ufshcd_dme_get(hba,
++				      UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE,
++						      UIC_ARG_MPHY_TX_GEN_SEL_INDEX(1)),
++				      &tx_fsm_val_1);
++		if (err || (tx_fsm_val_0 == TX_FSM_HIBERN8 &&
++			    tx_fsm_val_1 == TX_FSM_HIBERN8))
++			break;
++
++		usleep_range(100, 200);
++	} while (--retries > 0);
++
++	if (!err && retries <= 0) {
++		err = ufshcd_dme_get(hba,
++				     UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE,
++						     UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)),
++				     &tx_fsm_val_0);
++		err |= ufshcd_dme_get(hba,
++				      UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE,
++						      UIC_ARG_MPHY_TX_GEN_SEL_INDEX(1)),
++				      &tx_fsm_val_1);
++	}
++
++	if (err) {
++		dev_err(hba->dev, "%s: unable to get TX_FSM_STATE, err %d\n",
++			__func__, err);
++	} else if (tx_fsm_val_0 != TX_FSM_HIBERN8 ||
++		   tx_fsm_val_1 != TX_FSM_HIBERN8) {
++		err = -ETIMEDOUT;
++		dev_err(hba->dev,
++			"%s: invalid TX_FSM_STATE, lane0 = %u, lane1 = %u\n",
++			__func__, tx_fsm_val_0, tx_fsm_val_1);
++	}
++
++	return err;
++}
++
++static void ufs_spacemit_dump_fsm_state(struct ufs_hba *hba)
++{
++	u32 tx0_fsm_val, tx1_fsm_val, rx0_fsm_val, rx1_fsm_val;
++	int err;
++
++	err = ufshcd_dme_get(hba,
++			     UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)),
++			     &tx0_fsm_val);
++	if (err)
++		return;
++
++	usleep_range(100, 200);
++
++	err = ufshcd_dme_get(hba,
++			     UIC_ARG_MIB_SEL(MPHY_TX_FSM_STATE, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(1)),
++			     &tx1_fsm_val);
++	if (err)
++		return;
++
++	usleep_range(100, 200);
++
++	err = ufshcd_dme_get(hba,
++			     UIC_ARG_MIB_SEL(MPHY_RX_FSM_STATE, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)),
++			     &rx0_fsm_val);
++	if (err)
++		return;
++
++	usleep_range(100, 200);
++
++	err = ufshcd_dme_get(hba,
++			     UIC_ARG_MIB_SEL(MPHY_RX_FSM_STATE, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)),
++			     &rx1_fsm_val);
++	if (err)
++		return;
++
++	usleep_range(100, 200);
++
++	if (!is_fsm_state_valid(tx0_fsm_val) || !is_fsm_state_valid(tx1_fsm_val) ||
++	    !is_fsm_state_valid(rx0_fsm_val) || !is_fsm_state_valid(rx1_fsm_val)) {
++		dev_warn(hba->dev, "FSM state invalid - TX:[0x%x, 0x%x], RX:[0x%x, 0x%x]\n",
++			 tx0_fsm_val, tx1_fsm_val, rx0_fsm_val, rx1_fsm_val);
++	}
++}
++
++static int ufs_spacemit_get_connected_tx_lanes(struct ufs_hba *hba, u32 *tx_lanes)
++{
++	int err;
++
++	err = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES), tx_lanes);
++	if (err)
++		dev_err(hba->dev, "%s: couldn't read PA_CONNECTEDTXDATALANES %d\n", __func__, err);
++
++	return err;
++}
++
++static u32 ufs_spacemit_get_sys1clk_1us(struct ufs_hba *hba)
++{
++	struct ufs_clk_info *clki, *ufs_aclk = NULL;
++	struct list_head *head = &hba->clk_list_head;
++	unsigned long rate_hz = 0;
++
++	if (!list_empty(head)) {
++		list_for_each_entry(clki, head, list) {
++			if (clki->name && !strcmp(clki->name, "aclk") && clki->clk) {
++				ufs_aclk = clki;
++				break;
++			}
++		}
++	}
++
++	if (ufs_aclk && ufs_aclk->clk)
++		rate_hz = clk_get_rate(ufs_aclk->clk);
++
++	if (!rate_hz)
++		return 0;
++
++	return DIV_ROUND_CLOSEST(rate_hz, 1000000);
++}
++
++static int ufs_spacemit_wait_mphy_pll_lock(struct ufs_hba *hba)
++{
++	int timeout = MPHY_PLL_LOCK_TIMEOUT_US;
++	u32 val;
++
++	while (timeout-- > 0) {
++		val = ufshcd_readl(hba, UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL);
++		if (val & MPHY_PLL_LOCK_BIT)
++			return 0;
++
++		udelay(1);
++	}
++
++	dev_err(hba->dev, "M-PHY PLL lock timeout\n");
++	return -ETIMEDOUT;
++}
++
++/**
++ * ufs_spacemit_mphy_init
++ * @hba: host controller instance
++ */
++static int ufs_spacemit_mphy_init(struct ufs_hba *hba)
++{
++	int ret;
++
++	/* reset all mphy logical */
++	ufshcd_writel(hba, 0x003, UFS_PHY_MNG_BASE + 0x0);
++	mdelay(1);
++
++	/* power up all */
++	ufshcd_writel(hba, MPHY_PU_ALL, UFS_PHY_MNG_BASE + 0x4);
++	mdelay(1);
++
++	/* asserted ana_rx_hb8_reset */
++	ufshcd_writel(hba, 0xb7f, UFS_PHY_MNG_BASE + 0x4);
++	mdelay(1);
++
++	/* deasserted ana_rx_hb8_reset */
++	ufshcd_writel(hba, MPHY_PU_ALL, UFS_PHY_MNG_BASE + 0x4);
++	mdelay(1);
++
++	/* deasserted ufs device reset & refer clk output enable */
++	ufshcd_writel(hba, 0x101, UFS_PHY_MNG_BASE + 0xC);
++	mdelay(1);
++
++	ret = ufs_spacemit_wait_mphy_pll_lock(hba);
++	if (ret < 0)
++		return ret;
++
++	dev_dbg(hba->dev, "M-PHY PLL locked successfully\n");
++
++	ufshcd_writel(hba, 0x1, UFS_PHY_MNG_BASE + 0x08);
++	udelay(5);
++
++	ufshcd_writel(hba, 0x40, UFS_ATOP_BASE + (0xC2 << 2));
++	udelay(5);
++
++	ufshcd_writel(hba, 0x0, UFS_PHY_MNG_BASE + 0x08);
++
++	mdelay(2);
++
++	dev_dbg(hba->dev, "M-PHY init completed\n");
++
++	return 0;
++}
++
++static int ufs_spacemit_uniprov1p6_init(struct ufs_hba *hba)
++{
++	/* PA_TXHSG1SYNCLENGTH */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1552), 0x4f);
++
++	/* PA_TXHSG1PREPARELENGTH */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1553), 0xf);
++
++	/* PA_TXHSG2SYNCLENGTH */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1554), 0x4f);
++
++	/* PA_TXHSG2PREPARELENGTH */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1555), 0xf);
++
++	/* PA_TXHSG3SYNCLENGTH */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1556), 0x4f);
++
++	/* PA_TXHSG3PREPARELENGTH */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1557), 0xf);
++
++	/* PA_TXMK2EXTENSION */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x155A), 0x0);
++
++	/* PA_PEERSCRAMBLING */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x155B), 0x1);
++
++	/* PA_TXSKIP */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x155C), 0x1);
++
++	/* PA_TXSKIPPERIOD */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x155D), 250);
++
++	/* PA_LOCAL_TX_LCC_ENABLE */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x155E), 0x0);
++
++	/* PA_PEER_TX_LCC_ENABLE */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x155F), 0x0);
++
++	/* PA_SCRAMBLING */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1585), 0x1);
++
++	/* PA_GRANULARITY */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15AA), 0x1);
++
++	/* PA_MK2EXTENSIONGUARDBAND */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15AB), 0x0);
++
++	/* PA_STALLNOCONFIGTIME */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15A3), 15);
++
++	/* PA_TACTIVATE */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x15A8), 0x64);
++
++	/* PA_TXTRAILINGCLOCKS */
++	ufshcd_dme_set(hba, UIC_ARG_MIB(0x1564), 0x64);
++
++	/* RX_LS_PREPARELEN_TIME RX0 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008D, 4), 0x0B);
++
++	/* RX_LS_PREPARELEN_TIME RX1 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008D, 5), 0X0B);
++
++	/* RX_HIBERNATE_BKEN RX0 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x00F4, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)), 0x9F);
++
++	/* RX_HIBERNATE_BKEN RX1 */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x00F4, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)), 0x9F);
++
++	/* PWM_BURST_closure_length */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008E, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)), 15);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x008E, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)), 15);
++
++	/* min_stall_not_config_time*/
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0088, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)), 0xFF);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0088, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)), 0xFF);
++
++	/* TX HB8_TIME CAP */
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x000F, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)), 0x64);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x000F, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(1)), 0x64);
++
++	/*RX HB8_TIME CAP*/
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0092, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)), 0x64);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x0092, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)), 0x64);
++
++	/*TX EQ 3DB*/
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x00CD, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)), 0x5);
++
++	/*RX garbage cnt = 32 SI*/
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x00F2, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)), 0x9F);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0x00F2, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)), 0x9F);
++
++	dev_info(hba->dev, "UniPro v1.6 init completed\n");
++
++	return 0;
++}
++
++static void ufs_spacemit_set_dev_cap(struct ufs_host_params *host_params, u32 pwr_hs)
++{
++	if (!host_params)
++		return;
++
++	memset(host_params, 0, sizeof(struct ufs_host_params));
++	host_params->tx_lanes = UFS_SPACEMIT_K3_LIMIT_NUM_LANES_TX;
++	host_params->rx_lanes = UFS_SPACEMIT_K3_LIMIT_NUM_LANES_RX;
++	host_params->hs_rx_gear = UFS_SPACEMIT_K3_LIMIT_HSGEAR_RX;
++	host_params->hs_tx_gear = UFS_SPACEMIT_K3_LIMIT_HSGEAR_TX;
++	host_params->pwm_rx_gear = UFS_SPACEMIT_K3_LIMIT_PWMGEAR_RX;
++	host_params->pwm_tx_gear = UFS_SPACEMIT_K3_LIMIT_PWMGEAR_TX;
++	host_params->rx_pwr_pwm = UFS_SPACEMIT_K3_LIMIT_RX_PWR_PWM;
++	host_params->tx_pwr_pwm = UFS_SPACEMIT_K3_LIMIT_TX_PWR_PWM;
++	host_params->rx_pwr_hs = pwr_hs;
++	host_params->tx_pwr_hs = pwr_hs;
++	host_params->hs_rate = UFS_SPACEMIT_K3_LIMIT_HS_RATE;
++	host_params->desired_working_mode = UFS_HS_MODE;
++}
++
++static int ufs_spacemit_link_startup_pre_change(struct ufs_hba *hba)
++{
++	u32 value, sys1clk_1us;
++
++	ufs_spacemit_mphy_init(hba);
++
++	ufs_spacemit_uniprov1p6_init(hba);
++
++	/* config sysclk and tx symbol clk before link startup */
++	value = UFS_MAX_LINKSTARTUP_TIMER;
++
++	/* clear bit0~bit3, select b0 design */
++	value &= ~0xf;
++
++	ufshcd_writel(hba, value, UFS_PA_LINK_STARTUP_TIMER);
++
++	sys1clk_1us = ufs_spacemit_get_sys1clk_1us(hba);
++	if (!sys1clk_1us)
++		sys1clk_1us = DIV_ROUND_CLOSEST(UFS_ACLK_LOW_FREQ_HZ, 1000000);
++	ufshcd_writel(hba, sys1clk_1us, UFS_SYS1CLK_1US);
++	ufshcd_writel(hba, UFS_TX_SYMBO_CLK, UFS_TX_SYMBOL_CLK_NS_US);
++
++	dev_dbg(hba->dev, "REG_UFS_SYS1CLK_1US: 0x%x\n", ufshcd_readl(hba, UFS_SYS1CLK_1US));
++	dev_dbg(hba->dev, "REG_UFS_TX_SYMBOL_CLK_NS_US: 0x%x\n",
++		ufshcd_readl(hba, UFS_TX_SYMBOL_CLK_NS_US));
++
++	return 0;
++}
++
++static int ufs_spacemit_link_startup_post_change(struct ufs_hba *hba)
++{
++	u32 tx_lanes;
++
++	/* add 0xe8 make UFS2.1 run GEAR3 + 2Lane@409M */
++	mdelay(5);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xe8, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)), 0x97);
++	mdelay(1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xe8, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)), 0xd7);
++	mdelay(1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(0xe8, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)), 0x17);
++
++	ufshcd_dme_set(hba, UIC_ARG_MIB(DL_AFC0REQTIMEOUTVAL), UFS_DL_AFC0REQTIMEOUTVAL_MAX);
++
++	return ufs_spacemit_get_connected_tx_lanes(hba, &tx_lanes);
++}
++
++static int ufs_spacemit_link_startup_notify(struct ufs_hba *hba,
++					    enum ufs_notify_change_status status)
++{
++	switch (status) {
++	case PRE_CHANGE:
++		ufs_spacemit_link_startup_pre_change(hba);
++		break;
++	case POST_CHANGE:
++		ufs_spacemit_link_startup_post_change(hba);
++		break;
++	default:
++		break;
++	}
++
++	return 0;
++}
++
++static int ufs_spacemit_negotiate_pwr_mode(struct ufs_hba *hba,
++					   const struct ufs_pa_layer_attr *dev_max_params,
++					   struct ufs_pa_layer_attr *dev_req_params)
++{
++	struct ufs_host_params host_params;
++	int ret;
++
++	ufs_spacemit_set_dev_cap(&host_params, FAST_MODE);
++	ret = ufshcd_negotiate_pwr_params(&host_params, dev_max_params,
++					  dev_req_params);
++	if (ret) {
++		dev_err(hba->dev, "Failed to negotiate power params: %d\n", ret);
++		return ret;
++	}
++
++	dev_dbg(hba->dev,
++		"Power mode config - gear_rx:%d, gear_tx:%d, lane_rx:%d, lane_tx:%d, pwr_rx:%d, pwr_tx:%d, hs_rate:%d\n",
++		dev_req_params->gear_rx, dev_req_params->gear_tx, dev_req_params->lane_rx,
++		dev_req_params->lane_tx, dev_req_params->pwr_rx, dev_req_params->pwr_tx,
++		dev_req_params->hs_rate);
++
++	return ret;
++}
++
++static int ufs_spacemit_pwr_change_notify(struct ufs_hba *hba,
++					  enum ufs_notify_change_status status,
++					  struct ufs_pa_layer_attr *dev_req_params)
++{
++	struct ufs_spacemit_host *host = ufshcd_get_variant(hba);
++	int ret = 0;
++
++	if (!dev_req_params) {
++		dev_err(hba->dev, "Invalid Parameters\n");
++		return -EINVAL;
++	}
++
++	switch (status) {
++	case PRE_CHANGE:
++		break;
++	case POST_CHANGE:
++		/* cache the power mode parameters to use internally */
++		memcpy(&host->dev_req_params, dev_req_params, sizeof(*dev_req_params));
++		ret = ufs_spacemit_wait_mphy_pll_lock(hba);
++		if (ret < 0)
++			return ret;
++
++		dev_dbg(hba->dev, "M-PHY PLL locked after power mode change\n");
++		/*set ANA_HSGEAR_CTRL_ATTR back to default value*/
++		ufshcd_dme_set(hba, UIC_ARG_MIB(ANA_HSGEAR_CTRL_ATTR), 0x00);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return ret;
++}
++
++static int ufs_spacemit_quirk_host_pa_saveconfigtime(struct ufs_hba *hba)
++{
++	int err;
++	u32 pa_vs_config_reg1;
++
++	err = ufshcd_dme_get(hba, UIC_ARG_MIB(UFS_PA_VS_CONFIG_REG1), &pa_vs_config_reg1);
++	if (err)
++		return err;
++
++	/* Allow extension of MSB bits of PA_SaveConfigTime attribute */
++	return ufshcd_dme_set(hba, UIC_ARG_MIB(UFS_PA_VS_CONFIG_REG1),
++			      (pa_vs_config_reg1 | (1 << 12)));
++}
++
++static int ufs_spacemit_apply_dev_quirks(struct ufs_hba *hba)
++{
++	if (hba->dev_quirks & UFS_DEVICE_QUIRK_HOST_PA_SAVECONFIGTIME)
++		ufs_spacemit_quirk_host_pa_saveconfigtime(hba);
++
++	if (hba->dev_info.wmanufacturerid == UFS_VENDOR_WDC)
++		hba->dev_quirks |= UFS_DEVICE_QUIRK_HOST_PA_TACTIVATE;
++
++	/*LCC_DISABLE*/
++	mdelay(50);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(TX_LCC_ENABLE, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)), 0);
++	mdelay(1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(TX_LCC_ENABLE, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(1)), 0);
++
++	/*TX_Min_ActivateTime*/
++	mdelay(1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(TX_MIN_ACTIVATETIME, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0)),
++		       0x0);
++	mdelay(1);
++	ufshcd_dme_set(hba, UIC_ARG_MIB_SEL(TX_MIN_ACTIVATETIME, UIC_ARG_MPHY_TX_GEN_SEL_INDEX(1)),
++		       0x0);
++	mdelay(10);
++
++	/*use backdoor reg to pre-set TX RATE/GEAR to let PLL lock before set_power_mode switch*/
++	ufshcd_dme_set(hba, UIC_ARG_MIB(ANA_HSGEAR_CTRL_ATTR), 0x25);
++	mdelay(10);
++
++	return ufs_spacemit_wait_mphy_pll_lock(hba);
++}
++
++/**
++ * ufs_spacemit_advertise_quirks - advertise the known Spacemit UFS controller quirks
++ * @hba: host controller instance
++ *
++ * Spacemit UFS host controller might have some non standard behaviours (quirks)
++ * than what is specified by UFSHCI specification. Advertise all such
++ * quirks to standard UFS host controller driver so standard takes them into
++ * account.
++ */
++static void ufs_spacemit_advertise_quirks(struct ufs_hba *hba)
++{
++	hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
++}
++
++/**
++ * ufs_spacemit_fsm_dump_work - Deferred work to dump FSM state
++ * @work: work structure
++ *
++ * This function is called from a workqueue context (not interrupt context),
++ * allowing safe execution of blocking operations like ufshcd_dme_get().
++ */
++static void ufs_spacemit_fsm_dump_work(struct work_struct *work)
++{
++	struct ufs_spacemit_host *host = container_of(work, struct ufs_spacemit_host,
++							  fsm_dump_work);
++	struct ufs_hba *hba = host->hba;
++
++	/* Safe to call blocking functions in workqueue context */
++	if (ufshcd_is_link_active(hba))
++		ufs_spacemit_dump_fsm_state(hba);
++}
++
++/**
++ * ufs_spacemit_init - init phy and prepare clk
++ * @hba: host controller instance
++ */
++static int ufs_spacemit_init(struct ufs_hba *hba)
++{
++	int err = 0;
++	struct device *dev = hba->dev;
++	struct ufs_spacemit_host *host;
++
++	host = devm_kzalloc(dev, sizeof(*host), GFP_KERNEL);
++	if (!host)
++		return -ENOMEM;
++
++	host->rst = devm_reset_control_get_optional_exclusive_deasserted(dev, NULL);
++	if (IS_ERR(host->rst))
++		return dev_err_probe(dev, PTR_ERR(host->rst),
++				     "Failed to get reset control\n");
++
++	host->hba = hba;
++	ufshcd_set_variant(hba, host);
++	ufs_spacemit_advertise_quirks(hba);
++
++	/* Initialize workqueue for deferred FSM state dump */
++	INIT_WORK(&host->fsm_dump_work, ufs_spacemit_fsm_dump_work);
++
++	err = ufshcd_vops_phy_initialization(host->hba);
++	return err;
++}
++
++/**
++ * ufs_spacemit_device_reset - Toggle device reset line
++ * @hba: per-adapter instance
++ *
++ * Toggles the reset line to reset the attached UFS device.
++ *
++ * Returns: 0 on success
++ */
++static int ufs_spacemit_device_reset(struct ufs_hba *hba)
++{
++	/* Stop device ref_clk & asserted ufs device reset */
++	ufshcd_writel(hba, 0x000, UFS_PHY_MNG_BASE + UFS_DEVICE_IO_CTRL);
++	mdelay(1);
++
++	/* Enable device ref_clk & de-asserted ufs device reset */
++	ufshcd_writel(hba, MPHY_DEVICE_RESET_DEASSERT, UFS_PHY_MNG_BASE + UFS_DEVICE_IO_CTRL);
++	mdelay(1);
++
++	return 0;
++}
++
++/**
++ * ufs_spacemit_event_notify - Handle UFS error events
++ * @hba: host controller instance
++ * @evt: event type
++ * @data: event-specific data
++ *
++ * Handles error events from UFS core, dumps registers immediately
++ * and schedules FSM state dump for later execution in workqueue context.
++ */
++static void ufs_spacemit_event_notify(struct ufs_hba *hba, enum ufs_event_type evt, void *data)
++{
++	struct ufs_spacemit_host *host = ufshcd_get_variant(hba);
++	bool dump_regs = false;
++
++	switch (evt) {
++	case UFS_EVT_PA_ERR:
++		if (data)
++			dev_warn(hba->dev, "PA error event, INT errors:0x%x, PA_ERR_CODE:0x%x\n",
++				 hba->errors, *(u32 *)data);
++
++		dump_regs = true;
++		break;
++
++	case UFS_EVT_DL_ERR:
++		if (data)
++			dev_warn(hba->dev, "DL error event, INT errors:0x%x, DL_ERR:0x%x\n",
++				 hba->errors, *(u32 *)data);
++
++		dump_regs = true;
++		break;
++
++	case UFS_EVT_ABORT:
++		dev_warn(hba->dev, "Abort event, INT errors:0x%x\n", hba->errors);
++		break;
++
++	default:
++		break;
++	}
++
++	/* Dump registers if error occurred (safe in interrupt context) */
++	if (hba->errors || dump_regs)
++		ufs_spacemit_dump_host_regs(hba);
++
++	/* Schedule FSM state dump in workqueue context (not in interrupt context) */
++	if (ufshcd_is_link_active(hba) && host)
++		queue_work(system_wq, &host->fsm_dump_work);
++}
++
++/**
++ * ufs_spacemit_hibern8_notify - Handle hibernate enter/exit
++ * @hba: host controller instance
++ * @cmd: UIC command (HIBER_ENTER or HIBER_EXIT)
++ * @status: notification status
++ *
++ * Manages M-PHY power state during hibernate transitions.
++ */
++static void ufs_spacemit_hibern8_notify(struct ufs_hba *hba, enum uic_cmd_dme cmd,
++					enum ufs_notify_change_status status)
++{
++	int ret;
++
++	dev_dbg(hba->dev, "Hibern8 notify: cmd=%d, status=%d\n", cmd, status);
++	if (status == PRE_CHANGE) {
++		if (cmd == UIC_CMD_DME_HIBER_EXIT) {
++			mdelay(1);
++
++			/* Enable reference clock */
++			ufshcd_writel(hba, MPHY_DEVICE_RESET_DEASSERT,
++				      UFS_PHY_MNG_BASE + UFS_DEVICE_IO_CTRL);
++			mdelay(1);
++
++			/* Power up all */
++			ufshcd_writel(hba, MPHY_PU_ALL, UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL);
++			mdelay(1);
++
++			/* Assert ana_rx_hb8_reset */
++			ufshcd_writel(hba, MPHY_PU_WITH_HB8_RESET,
++				      UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL);
++			mdelay(1);
++
++			/* Deassert ana_rx_hb8_reset */
++			ufshcd_writel(hba, MPHY_PU_ALL, UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL);
++
++			ret = ufs_spacemit_wait_mphy_pll_lock(hba);
++			if (ret < 0)
++				return;
++
++			mdelay(1);
++			ufshcd_dme_set(hba, UIC_ARG_MIB(0xdd), 0x57);
++			mdelay(1);
++			ufshcd_dme_set(hba, UIC_ARG_MIB(0xe8), 0x57);
++		}
++	}
++
++	if (status == PRE_CHANGE) {
++		if (cmd == UIC_CMD_DME_HIBER_ENTER) {
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)),
++				       0x84);
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)),
++				       0x84);
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)),
++				       0x85);
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)),
++				       0x85);
++		}
++	}
++
++	if (status == POST_CHANGE) {
++		if (cmd == UIC_CMD_DME_HIBER_ENTER) {
++			ufs_spacemit_check_hibern8(hba);
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)),
++				       0x84);
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)),
++				       0x84);
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0)),
++				       0x80);
++			ufshcd_dme_set(hba,
++				       UIC_ARG_MIB_SEL(0xf1, UIC_ARG_MPHY_RX_GEN_SEL_INDEX(1)),
++				       0x80);
++
++			mdelay(1);
++			ufshcd_dme_set(hba, UIC_ARG_MIB(0xdd), 0x57);
++			mdelay(1);
++			ufshcd_dme_set(hba, UIC_ARG_MIB(0xdd), 0xd7);
++			mdelay(1);
++			ufshcd_dme_set(hba, UIC_ARG_MIB(0xe8), 0x57);
++			mdelay(1);
++			ufshcd_dme_set(hba, UIC_ARG_MIB(0xe8), 0xd7);
++			mdelay(1);
++
++			/* Power down M-PHY */
++			ufshcd_writel(hba, 0x0, UFS_PHY_MNG_BASE + UFS_MPHY_PU_CTRL);
++			mdelay(1);
++
++			/* Keep reference clock enabled, assert device reset */
++			ufshcd_writel(hba, MPHY_DEVICE_RESET_ASSERT,
++				      UFS_PHY_MNG_BASE + UFS_DEVICE_IO_CTRL);
++		}
++	}
++}
++
++/**
++ * ufs_spacemit_hce_enable_notify - Configure HCE enable sequence
++ * @hba: host controller instance
++ * @status: notification status (PRE_CHANGE or POST_CHANGE)
++ *
++ * Configures host controller enable with proper sequencing.
++ * Handles crypto enable if supported.
++ *
++ * Returns: 0 on success
++ */
++static int ufs_spacemit_hce_enable_notify(struct ufs_hba *hba,
++					  enum ufs_notify_change_status status)
++{
++	struct ufs_spacemit_host *host = ufshcd_get_variant(hba);
++	u32 enable_val, val;
++
++	if (status == PRE_CHANGE) {
++		enable_val = CONTROLLER_ENABLE;
++
++		if (hba->caps & UFSHCD_CAP_CRYPTO)
++			enable_val = CRYPTO_GENERAL_ENABLE | CONTROLLER_ENABLE;
++
++		if (!host->first_hce_done) {
++			host->first_hce_done = true;
++			dev_dbg(hba->dev, "First HCE enable\n");
++		} else {
++			val = ufshcd_readl(hba, REG_CONTROLLER_ENABLE);
++			if (val == enable_val) {
++				ufshcd_writel(hba, enable_val & (1 << CONTROLLER_ENABLE),
++					      REG_CONTROLLER_ENABLE);
++
++				while (ufshcd_readl(hba, REG_CONTROLLER_ENABLE) ==
++				       (enable_val & (1 << CONTROLLER_ENABLE)))
++					;
++			}
++		}
++	}
++
++	return 0;
++}
++
++/**
++ * struct ufs_hba_spacemit_vops - UFS Spacemit specific variant operations
++ *
++ * The variant operations configure the necessary controller and PHY
++ * handshake during initialization.
++ */
++static const struct ufs_hba_variant_ops ufs_hba_spacemit_vops = {
++	.name = "ufshcd-spacemit",
++	.init = ufs_spacemit_init,
++	.link_startup_notify = ufs_spacemit_link_startup_notify,
++	.negotiate_pwr_mode = ufs_spacemit_negotiate_pwr_mode,
++	.pwr_change_notify = ufs_spacemit_pwr_change_notify,
++	.device_reset = ufs_spacemit_device_reset,
++	.event_notify = ufs_spacemit_event_notify,
++	.apply_dev_quirks = ufs_spacemit_apply_dev_quirks,
++	.hibern8_notify = ufs_spacemit_hibern8_notify,
++	.hce_enable_notify = ufs_spacemit_hce_enable_notify,
++};
++
++static const struct of_device_id ufs_spacemit_of_match[] = {
++	{ .compatible = "spacemit,k3-ufshc" },
++	{ /* sentinel */ },
++};
++MODULE_DEVICE_TABLE(of, ufs_spacemit_of_match);
++
++static int ufs_spacemit_probe(struct platform_device *pdev)
++{
++	return ufshcd_pltfrm_init(pdev, &ufs_hba_spacemit_vops);
++}
++
++static void ufs_spacemit_remove(struct platform_device *pdev)
++{
++	ufshcd_pltfrm_remove(pdev);
++}
++
++static struct platform_driver ufs_spacemit_pltform = {
++	.probe	= ufs_spacemit_probe,
++	.remove	= ufs_spacemit_remove,
++	.driver	= {
++		.name	= "ufshcd-spacemit",
++		.of_match_table = of_match_ptr(ufs_spacemit_of_match),
++	},
++};
++module_platform_driver(ufs_spacemit_pltform);
++
++MODULE_DESCRIPTION("SpacemiT UFS Host Driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/ufs/host/ufs-spacemit.h b/drivers/ufs/host/ufs-spacemit.h
+new file mode 100644
+index 000000000000..6ae3c263a360
+--- /dev/null
++++ b/drivers/ufs/host/ufs-spacemit.h
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * SpacemiT UFS Host Controller driver
++ *
++ * Copyright (c) 2026 SpacemiT (Hangzhou) Technology Co. Ltd
++ */
++
++#ifndef _UFS_SPACEMIT_H_
++#define _UFS_SPACEMIT_H_
++
++#include <linux/reset-controller.h>
++#include <linux/reset.h>
++#include <linux/regulator/consumer.h>
++#include <linux/pm_qos.h>
++#include <linux/workqueue.h>
++
++/* Spacemit K3 UFS host controller vendor specific registers */
++#define UFS_SYS1CLK_1US			0xC0
++#define UFS_TX_SYMBOL_CLK_NS_US		0xC4
++#define UFS_LOCAL_PORT_ID_REG		0xC8
++#define UFS_PA_ERR_CODE			0xCC
++#define UFS_RETRY_TIMER_REG		0xD0
++#define UFS_PA_LINK_STARTUP_TIMER	0xD8
++#define UFS_CFG1			0xDC
++
++/* MPHY control registers */
++#define UFS_PHY_MNG_BASE		0x1B00
++#define UFS_MPHY_RST_CTRL		0x0
++#define UFS_MPHY_PU_CTRL		0x4
++#define UFS_MPHY_BKDR_CTRL		0x8
++#define UFS_DEVICE_IO_CTRL		0xC
++
++/* ATOP base*/
++#define UFS_ATOP_BASE			0x1C00
++
++#define UFS_SYSCLK			499
++#define UFS_TX_SYMBO_CLK		0x800
++#define UFS_MAX_LINKSTARTUP_TIMER	0xFFFFFFFF
++#define UFS_DL_AFC0REQTIMEOUTVAL_MAX	0xFFFF
++
++#define MPHY_TX_FSM_STATE		0x41
++#define TX_FSM_HIBERN8			0x1
++#define HBRN8_POLL_TOUT_MS		100
++#define DEFAULT_CLK_RATE_HZ		1000000
++#define BUS_VECTOR_NAME_LEN		32
++
++#define UFS_HW_VER_MAJOR_SHFT		28
++#define UFS_HW_VER_MAJOR_MASK		(0x000F << UFS_HW_VER_MAJOR_SHFT)
++#define UFS_HW_VER_MINOR_SHFT		16
++#define UFS_HW_VER_MINOR_MASK		(0x0FFF << UFS_HW_VER_MINOR_SHFT)
++#define UFS_HW_VER_STEP_SHFT		0
++#define UFS_HW_VER_STEP_MASK		(0xFFFF << UFS_HW_VER_STEP_SHFT)
++
++#define UFS_SPACEMIT_K3_LIMIT_NUM_LANES_RX	2
++#define UFS_SPACEMIT_K3_LIMIT_NUM_LANES_TX	2
++#define UFS_SPACEMIT_K3_LIMIT_HSGEAR_RX		UFS_HS_G3
++#define UFS_SPACEMIT_K3_LIMIT_HSGEAR_TX		UFS_HS_G3
++#define UFS_SPACEMIT_K3_LIMIT_PWMGEAR_RX	UFS_PWM_G4
++#define UFS_SPACEMIT_K3_LIMIT_PWMGEAR_TX	UFS_PWM_G4
++#define UFS_SPACEMIT_K3_LIMIT_RX_PWR_PWM	SLOW_MODE
++#define UFS_SPACEMIT_K3_LIMIT_TX_PWR_PWM	SLOW_MODE
++#define UFS_SPACEMIT_K3_LIMIT_RX_PWR_HS		FAST_MODE
++#define UFS_SPACEMIT_K3_LIMIT_TX_PWR_HS		FAST_MODE
++#define UFS_SPACEMIT_K3_LIMIT_HS_RATE		PA_HS_MODE_B
++#define UFS_SPACEMIT_K3_LIMIT_DESIRED_MODE	2
++
++#define UFS_PA_VS_CONFIG_REG1			0x9000
++#define UFS_DME_VS_CORE_CLK_CTRL		0xD002
++
++#define UFS_HCLKDIV_REG 0xFC
++
++struct ufs_spacemit_host {
++	struct ufs_hba *hba;
++	struct ufs_pa_layer_attr dev_req_params;
++	struct reset_control *rst;
++	u32 caps;
++	u32 lpm_qos;
++	u32 unipro_ver;
++	u32 remote_unipro_ver;
++	u8 prev_request_crypto;
++
++	bool is_lane_clks_on;
++	bool first_init_done;
++	bool first_hce_done;
++
++	/* Workqueue for deferred FSM state dump */
++	struct work_struct fsm_dump_work;
++};
++
++#endif /* _UFS_SPACEMIT_H_ */
