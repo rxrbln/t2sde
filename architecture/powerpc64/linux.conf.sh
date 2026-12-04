@@ -41,7 +41,7 @@
 		echo "CONFIG_HZ_1000=y"
 	else
 		echo "CONFIG_CPU_BIG_ENDIAN=y"
-		echo "CONFIG_NR_CPUS=8"
+		echo "CONFIG_NR_CPUS=32"
 		echo "# CONFIG_PPC_PSERIES is not"
 	fi
 } | m4 -I $base/architecture/$arch -I $base/architecture/powerpc -I $base/architecture/share
