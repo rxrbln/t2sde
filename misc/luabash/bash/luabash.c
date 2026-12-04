@@ -189,7 +189,8 @@ extern COMMAND *make_function_def __P((WORD_DESC *, COMMAND *, int, int));
 extern int execute_command __P((COMMAND *));
 
 extern SHELL_VAR* find_variable(const char *);
-extern SHELL_VAR* bind_variable(const char *, const char *);
+/* current bash has assignment flags, older bash ignores them */
+extern SHELL_VAR* bind_variable(const char *, const char *, int);
 extern SHELL_VAR* bind_function __P((const char *, COMMAND *));
 extern SHELL_VAR** all_shell_variables __P((void));
 #define value_cell(var) ((var)->value)
@@ -256,7 +257,7 @@ static const char *getvar(const char *name)
 	return var ? value_cell(var) : 0;
 }
 
-#define setvar(a,b) bind_variable(a,b)
+#define setvar(a,b) bind_variable(a,b,0)
 
 
 /* lua bash wrapper */
@@ -444,9 +445,19 @@ static int call_function(const char* func, WORD_LIST *argv)
     return EXECUTION_FAILURE;
   }
 
+  /* the Lua stack does not grow by itself for the arguments */
+  int argc = 1;
+  WORD_LIST *a;
+  for (a = argv; a; a = a->next)
+    argc++;
+  if (!lua_checkstack(L, argc)) {
+    fprintf(stderr, "lua bash error: too many arguments for %s\n", func);
+    return EXECUTION_FAILURE;
+  }
+
   lua_getglobal(L, func);
 
-  int argc = 0;
+  argc = 0;
   while (argv) {
     if (argv->word->word) {
       lua_pushstring(L, argv->word->word);
