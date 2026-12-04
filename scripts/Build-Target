@@ -452,9 +452,25 @@ pkgloop_package() {
 			(
 			# sort var/adm before the rest - so they can be extracted, quickly
 			(cd "$build_root/"
-			  (grep    ' var/adm' var/adm/flists/$pkg_name
-			   grep -v ' var/adm' var/adm/flists/$pkg_name) | cut -f2- -d' ' |
-			  tar -cf- --no-recursion --files-from=- | $compressor
+			  local perms=var/adm/perms/$pkg_name owner= group=
+			  [ $UID != 0 ] && owner=--owner=0 group=--group=0
+			  # one archive stream: parts without their end-of-archive marker
+			  ((grep    ' var/adm' var/adm/flists/$pkg_name
+			    grep -v ' var/adm' var/adm/flists/$pkg_name) | cut -f2- -d' ' |
+			   if [ -s $perms ]; then grep -vxF -f <(cut -f4- $perms); else cat; fi |
+			   tar -b1 -cf- $owner $group --no-recursion --files-from=- | head -c -1024
+
+			   # append the files with recorded ownership and permissions
+			   [ -s $perms ] && cut -f1-3 $perms | sort -u |
+			   while IFS=$'\t' read uid gid mode; do
+				gawk -F '\t' -v k="$uid:$gid:$mode" \
+				     '($1 ":" $2 ":" $3) == k { print $4 }' $perms |
+				tar -b1 -cf- --no-recursion --files-from=- \
+				    $([ $uid = - ] && echo $owner || echo --owner=$uid) \
+				    $([ $gid = - ] && echo $group || echo --group=$gid) \
+				    $([ $mode = - ] || echo --mode=$mode) | head -c -1024
+			   done
+			   head -c 1024 /dev/zero) | $compressor
 			) > ${build_pkgs}/$file.tmp
 			mv ${build_pkgs}/$file{.tmp,}
 
