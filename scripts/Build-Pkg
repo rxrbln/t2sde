@@ -286,7 +286,7 @@ if [ -z "$confdir" ]; then
 fi
 
 mkdir -p $root/var/adm/{logs,flists,olists,md5sums,packages,dependencies,\
-dep-debug,parse-config,cache,descs}
+dep-debug,parse-config,cache,descs,perms}
 rm -f $root/var/adm/logs/$stagelevel-$xpkg.{out,log,err}
 
 md5sum=md5sum
@@ -711,6 +711,10 @@ hook_eval prepare
 	done
 	[ "$SDECFG_CREATE_CACHE" = 1 ] &&
 		touch var/adm/cache/$xpkg && echo var/adm/cache/$xpkg >> $builddir/flist.txt
+	rm -f var/adm/perms/$xpkg
+	[ -s $builddir/perms ] &&
+		touch var/adm/perms/$xpkg && echo var/adm/perms/$xpkg >> $builddir/flist.txt ||
+		var_append flistdel '|' "var/adm/perms/${xpkg//+/\\+}"
 
 
 	if [ "$SDECFG_FLIST" = "strace" ]; then
@@ -801,6 +805,26 @@ hook_eval prepare
 	fi
 	echo Found `wc -l < var/adm/flists/$xpkg` "files for this package."
 	echo Found `wc -l < var/adm/olists/$xpkg` "orphaned files for this package."
+
+	# merge the chown/chmod requests of non-root builds per package file
+	if [ -s $builddir/perms ]; then
+		echo "Recording ownership and permissions ..."
+		gawk -F '\t' -v root="$(pwd -P)/" '
+		    ARGIND == 1 { sub(/^[^ ]* /, ""); infl[$0] = 1; next }
+		    {
+			f = $3
+			if (substr(f, 1, length(root)) != root) next
+			f = substr(f, length(root) + 1)
+			if (!infl[f]) next
+			if (!(f in uid)) uid[f] = gid[f] = mode[f] = "-"
+			if ($1 == "chmod") { mode[f] = $2; next }
+			split($2, og, ":")
+			if (og[1] != -1) uid[f] = og[1]
+			if (og[2] != -1) gid[f] = og[2]
+		    }
+		    END { for (f in uid) print uid[f] "\t" gid[f] "\t" mode[f] "\t" f }
+		' var/adm/flists/$xpkg $builddir/perms | sort -t $'\t' -k4 > var/adm/perms/$xpkg
+	fi
 
 	if [ $stagelevel -gt 0 ] && [ "$SDECFG_FLIST" = "flwrapper" -o "$SDECFG_FLIST" = "strace" ]
 	then
