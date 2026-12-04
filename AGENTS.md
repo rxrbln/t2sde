@@ -173,6 +173,8 @@ generically and drop the per package copies in the same commit.
 ## Local git history
 
 - One-line commit subjects starting with `<pkg>: `, no trailers.
+- A commit adding a package names its `[I]` title in the subject:
+  `prctl: added - Process Control operations`.
 - Same-kind changes across packages go into one topic commit, e.g. the trivial
   `[F] CROSS`/`[R]` marks, "no introspection and vapi without
   gobject-introspection", "no docs when their build tools are missing or when
