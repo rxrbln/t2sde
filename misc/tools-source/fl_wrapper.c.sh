@@ -102,7 +102,7 @@ static void handle_file_access_before(const char *, const char *, struct status_
 static void handle_file_access_after(const char *, const char *, struct status_t *);
 
 char *cmdname = "unkown";
-char wlog[PATH_MAX], rlog[PATH_MAX], filterdir[PATH_MAX];
+char wlog[PATH_MAX], rlog[PATH_MAX], plog[PATH_MAX], filterdir[PATH_MAX];
 
 #ifndef __gnu_hurd__
 __thread char atpath[PATH_MAX];
@@ -446,6 +446,7 @@ void __attribute__ ((constructor)) fl_wrapper_init()
 	   the perl/spamassassin build ... */
 	copy_getenv(wlog, "FLWRAPPER_WLOG", sizeof(wlog), 0);
 	copy_getenv(rlog, "FLWRAPPER_RLOG", sizeof(rlog), 0);
+	copy_getenv(plog, "FLWRAPPER_PLOG", sizeof(plog), 0);
 	copy_getenv(filterdir, "FLWRAPPER_FILTERDIR", sizeof(filterdir), 1);
 
 	/* split filterdir strings once at startup to 0 terminated list */
@@ -551,6 +552,7 @@ static void handle_file_access_after(const char * func, const char * file,
 #endif
 	if ( !strcmp(file, wlog) ) return;
 	if ( !strcmp(file, rlog) ) return;
+	if ( !strcmp(file, plog) ) return;
 	if ( lstat(file, &st) ) return;
 
 	if ( (status != 0) && (status->inode != st.st_ino ||
@@ -593,4 +595,167 @@ static void handle_file_access_after(const char * func, const char * file,
 		getpid(), func, file);
 #endif
 }
+
+/* Non-root builds: chown() can not be applied, and chmod() special bits might
+ * not be (sgid of a foreign group) or later lost. Record the requested owner,
+ * group and special mode for the package creation in $FLWRAPPER_PLOG. */
+static void handle_perms(const char * file, int follow, const char * perms)
+{
+	static int (*orig_open)(const char*, int, ...) = 0;
+	char absfile[PATH_MAX], buf[PATH_MAX + 128];
+	int fd;
+
+	sort_of_realpath(file, absfile);
+	if (follow) {
+		if (!realpath(file, absfile))
+			sort_of_realpath(file, absfile);
+	} else {
+		/* resolve the parent, e.g. gnulib's /proc/self/fd/N/file */
+		char dir[PATH_MAX], *base = strrchr(absfile, '/');
+		if (base && base != absfile) {
+			*base = 0;
+			if (realpath(absfile, dir)) {
+				strncat(dir, "/", sizeof(dir) - strlen(dir) - 1);
+				strncat(dir, base + 1, sizeof(dir) - strlen(dir) - 1);
+				strcpy(absfile, dir);
+			} else
+				*base = '/';
+		}
+	}
+
+	snprintf(buf, sizeof(buf), "%s\t%s\n", perms, absfile);
+
+	if (!orig_open) orig_open = get_dl_symbol("open");
+	fd = orig_open(plog, O_APPEND|O_WRONLY|O_CREAT, 0644);
+	if (fd == -1) return;
+	write(fd, buf, strlen(buf));
+	close(fd);
+}
+
+/* the chown failed with EPERM (or EINVAL for unmapped user namespace ids),
+ * the file exists, record the requested owner and fake success */
+static int handle_chown(const char * file, int follow, int rc,
+                        uid_t o, gid_t g)
+{
+	char perms[64];
+
+	if (!initialized || !*plog || !file) return rc;
+	if (rc && errno != EPERM && errno != EINVAL) return rc;
+
+	snprintf(perms, sizeof(perms), "chown\t%d:%d", (int)o, (int)g);
+	handle_perms(file, follow, perms);
+	return 0;
+}
+
+static int perms_before(const char * file, int follow, mode_t * old)
+{
+	struct stat st;
+
+	if (!initialized || !*plog || !file) return 0;
+	if (follow ? stat(file, &st) : lstat(file, &st)) return 0;
+	*old = st.st_mode;
+	return 1;
+}
+
+static int handle_chmod(const char * file, int follow, int rc,
+                        mode_t m, mode_t old)
+{
+	char perms[64];
+
+	if (rc || !((m | old) & 07000)) return rc;
+
+	snprintf(perms, sizeof(perms), "chmod\t%04o", (unsigned)(m & 07777));
+	handle_perms(file, follow, perms);
+	return rc;
+}
+
+#define GET_ORIG(f) if (!orig_##f) orig_##f = get_dl_symbol(#f)
+
+extern int chown(const char* f, uid_t o, gid_t g);
+int (*orig_chown)(const char*, uid_t, gid_t) = 0;
+int chown(const char* f, uid_t o, gid_t g)
+{
+	GET_ORIG(chown);
+	return handle_chown(f, 1, orig_chown(f, o, g), o, g);
+}
+
+extern int lchown(const char* f, uid_t o, gid_t g);
+int (*orig_lchown)(const char*, uid_t, gid_t) = 0;
+int lchown(const char* f, uid_t o, gid_t g)
+{
+	GET_ORIG(lchown);
+	return handle_chown(f, 0, orig_lchown(f, o, g), o, g);
+}
+
+extern int chmod(const char* f, mode_t m);
+int (*orig_chmod)(const char*, mode_t) = 0;
+int chmod(const char* f, mode_t m)
+{
+	mode_t old = 0;
+	int track = perms_before(f, 1, &old);
+
+	GET_ORIG(chmod);
+	int rc = orig_chmod(f, m);
+	return track ? handle_chmod(f, 1, rc, m, old) : rc;
+}
+
+#ifndef __gnu_hurd__
+static const char * fd_path(int fd)
+{
+	return fd < 0 ? 0 : getatpath(fd, 0);
+}
+
+static const char * at_path(int atfd, const char* f, int flags)
+{
+	if (flags & AT_EMPTY_PATH && !*f)
+		return atfd == AT_FDCWD ? "." : fd_path(atfd);
+	return atfd == AT_FDCWD || *f == '/' ? f : getatpath(atfd, f);
+}
+
+extern int fchown(int fd, uid_t o, gid_t g);
+int (*orig_fchown)(int, uid_t, gid_t) = 0;
+int fchown(int fd, uid_t o, gid_t g)
+{
+	GET_ORIG(fchown);
+	int rc = orig_fchown(fd, o, g);
+	return *plog ? handle_chown(fd_path(fd), 0, rc, o, g) : rc;
+}
+
+extern int fchownat(int atfd, const char* f, uid_t o, gid_t g, int flags);
+int (*orig_fchownat)(int, const char*, uid_t, gid_t, int) = 0;
+int fchownat(int atfd, const char* f, uid_t o, gid_t g, int flags)
+{
+	GET_ORIG(fchownat);
+	int rc = orig_fchownat(atfd, f, o, g, flags);
+	return *plog ? handle_chown(at_path(atfd, f, flags),
+		!(flags & AT_SYMLINK_NOFOLLOW), rc, o, g) : rc;
+}
+
+extern int fchmod(int fd, mode_t m);
+int (*orig_fchmod)(int, mode_t) = 0;
+int fchmod(int fd, mode_t m)
+{
+	mode_t old = 0;
+	const char* f = *plog ? fd_path(fd) : 0;
+	int track = perms_before(f, 0, &old);
+
+	GET_ORIG(fchmod);
+	int rc = orig_fchmod(fd, m);
+	return track ? handle_chmod(f, 0, rc, m, old) : rc;
+}
+
+extern int fchmodat(int atfd, const char* f, mode_t m, int flags);
+int (*orig_fchmodat)(int, const char*, mode_t, int) = 0;
+int fchmodat(int atfd, const char* f, mode_t m, int flags)
+{
+	mode_t old = 0;
+	int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+	const char* f2 = *plog ? at_path(atfd, f, flags) : 0;
+	int track = perms_before(f2, follow, &old);
+
+	GET_ORIG(fchmodat);
+	int rc = orig_fchmodat(atfd, f, m, flags);
+	return track ? handle_chmod(f2, follow, rc, m, old) : rc;
+}
+#endif
 EOT
