@@ -21,10 +21,34 @@
 [V] 2.1.2
 
 [D] b293f4d077264108108bfb7f2012a4ebe100f67c8a5dbbb4c4ab9380 sbt-2.1.2.tar.gz https://github.com/sbt/sbt/archive/refs/tags/v2.1.2/
+[D] 80c5f9320879dfa670df71994eeca75e92ca058147bc15ac3ff804e3 sbt-2.1.2.tgz https://github.com/sbt/sbt/releases/download/v2.1.2/
 
 runmake=0
+var_append flistdel '|' 'run/user/.*'
 
-#needs musl-gcc
-hook_add premake 5 "./sbt nativeImage"
+# sbt needs sbt to build: bootstrap with the release launcher unless sbt
+# built from source, with its local-preloaded modules, is installed
+sbt_build() {
+	local sbt=$datadir/sbt/bin/sbt
+	if [ ! -d $root$datadir/sbt/lib/local-preloaded ]; then
+		tar -xf $(match_source_file -p sbt-$ver.tgz) -C $builddir
+		sbt=$builddir/sbt/bin/sbt
+	fi
+	# the release version, no source formatting (google-java-format fails with
+	# JDK 27 internals), no Scaladoc (it asks git for the revision)
+	CI=true $sbt -batch -Dsbt.ivy.home=$builddir/ivy2 "set ThisBuild / version := \"$ver\"; \
+set every Compile / javafmt := {}; set every Test / javafmt := {}; \
+set every Compile / packageDoc / publishArtifact := false; \
+publishLocal; bundledLauncherProj/packageBin"
+}
+hook_add inmake 5 sbt_build
 
-#needs install
+sbt_install() {
+	mkdir -p $root$datadir/sbt/bin $root$datadir/sbt/lib/local-preloaded $root$sysconfdir/sbt $root$bindir
+	install -m755 sbt $root$datadir/sbt/bin/
+	install -m644 $(find . -path '*/target/*' -name sbt-launch.jar | head -n 1) $root$datadir/sbt/bin/
+	install -m644 launcher-package/src/universal/conf/sbtopts $root$sysconfdir/sbt/
+	cp -r $builddir/ivy2/local/. $root$datadir/sbt/lib/local-preloaded/
+	ln -sfv $datadir/sbt/bin/sbt $root$bindir/sbt
+}
+hook_add postmake 5 sbt_install
