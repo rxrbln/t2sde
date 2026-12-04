@@ -189,7 +189,11 @@ $ret_type $function($p1)
 		getpid(), orig_$function, $function);
 #endif
 
-	if (a & O_CREAT) {
+#ifndef O_TMPFILE
+#  define O_TMPFILE 0
+#endif
+	/* O_TMPFILE without O_CREAT also takes the mode */
+	if (a & O_CREAT || (O_TMPFILE && (a & O_TMPFILE) == O_TMPFILE)) {
 	  va_list ap;
 
 	  va_start(ap, a);
