@@ -1,0 +1,133 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/intel-media-driver/generic-arch.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+Build on non-x86 hosts, e.g. for Arc GPUs: x86 intrinsics, cpuid and SSE
+flags only on x86, the C for Media copies use the generic C code elsewhere.
+
+--- media-driver-intel-media-26.4.3.orig/media_driver/media_top_cmake.cmake
++++ media-driver-intel-media-26.4.3/media_driver/media_top_cmake.cmake
+@@ -427,12 +427,16 @@ set (VP_PRIVATE_INCLUDE_DIRS_
+     ${SOFTLET_VP_PRIVATE_INCLUDE_DIRS_})
+ 
+ add_library(${LIB_NAME}_SSE2 OBJECT ${SOURCES_SSE2})
++    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86|i.86|AMD64|amd64")
+     target_compile_options(${LIB_NAME}_SSE2 PRIVATE -msse2)
++    endif()
+     target_include_directories(${LIB_NAME}_SSE2 BEFORE PRIVATE ${SOFTLET_MOS_PREPEND_INCLUDE_DIRS_} ${MOS_PUBLIC_INCLUDE_DIRS_} ${SOFTLET_MOS_PUBLIC_INCLUDE_DIRS_} ${COMMON_PRIVATE_INCLUDE_DIRS_} ${SOFTLET_MHW_PRIVATE_INCLUDE_DIRS_} ${SOFTLET_DDI_PUBLIC_INCLUDE_DIRS_})
+     target_link_libraries(${LIB_NAME}_SSE2 ${MEDIA_GMM_INTERFACE_LIBS})
+ 
+ add_library(${LIB_NAME}_SSE4 OBJECT ${SOURCES_SSE4})
++    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86|i.86|AMD64|amd64")
+     target_compile_options(${LIB_NAME}_SSE4 PRIVATE -msse4.1)
++    endif()
+     target_include_directories(${LIB_NAME}_SSE4 BEFORE PRIVATE ${SOFTLET_MOS_PREPEND_INCLUDE_DIRS_} ${MOS_PUBLIC_INCLUDE_DIRS_} ${SOFTLET_MOS_PUBLIC_INCLUDE_DIRS_} ${COMMON_PRIVATE_INCLUDE_DIRS_} ${SOFTLET_MHW_PRIVATE_INCLUDE_DIRS_} ${SOFTLET_DDI_PUBLIC_INCLUDE_DIRS_})
+     target_link_libraries(${LIB_NAME}_SSE4 ${MEDIA_GMM_INTERFACE_LIBS})
+ 
+--- media-driver-intel-media-26.4.3.orig/media_driver/agnostic/common/cm/cm_mem.h
++++ media-driver-intel-media-26.4.3/media_driver/agnostic/common/cm/cm_mem.h
+@@ -25,9 +25,12 @@
+ //!
+ #pragma once
+ 
++#if defined(__i386__) || defined(__x86_64__)
++#define CM_X86 1
+ #include <mmintrin.h>
+ #include <xmmintrin.h>
+ #include <emmintrin.h>
++#endif
+ #include "cm_debug.h"
+ #include "mos_utilities.h"
+ 
+@@ -43,7 +46,11 @@ enum CPU_INSTRUCTION_LEVEL
+     NUM_CPU_INSTRUCTION_LEVELS
+ };
+ 
++#ifdef CM_X86
+ typedef __m128              DQWORD;         // 128-bits,   16-bytes
++#else
++typedef uint8_t             DQWORD[16];     // 128-bits,   16-bytes
++#endif
+ typedef uint32_t            PREFETCH[8];    //             32-bytes
+ typedef uint32_t            CACHELINE[8];   //             32-bytes
+ typedef uint16_t            DHWORD[32];     // 512-bits,   64-bytes
+@@ -227,6 +234,9 @@ Output:
+ \*****************************************************************************/
+ inline CPU_INSTRUCTION_LEVEL GetCpuInstructionLevel( void )
+ {
++#ifndef CM_X86
++    return CPU_INSTRUCTION_LEVEL_UNKNOWN;
++#else
+     int cpuInfo[4];
+     memset( cpuInfo, 0, 4*sizeof(int) );
+ 
+@@ -255,6 +265,7 @@ inline CPU_INSTRUCTION_LEVEL GetCpuInstr
+     }
+ 
+     return cpuInstructionLevel;
++#endif
+ }
+ 
+ /*****************************************************************************\
+--- media-driver-intel-media-26.4.3.orig/media_driver/agnostic/common/cm/cm_mem.cpp
++++ media-driver-intel-media-26.4.3/media_driver/agnostic/common/cm/cm_mem.cpp
+@@ -33,7 +33,11 @@ typedef void(*t_CmFastMemCopyWC)( void*
+ 
+ #define CM_FAST_MEM_COPY_CPU_INIT_C(func)       (func ## _C)
+ #define CM_FAST_MEM_COPY_CPU_INIT_SSE2(func)    (func ## _SSE2)
++#ifdef CM_X86
+ #define CM_FAST_MEM_COPY_CPU_INIT(func)         (is_SSE2_available ? CM_FAST_MEM_COPY_CPU_INIT_SSE2(func) : CM_FAST_MEM_COPY_CPU_INIT_C(func))
++#else
++#define CM_FAST_MEM_COPY_CPU_INIT(func)         CM_FAST_MEM_COPY_CPU_INIT_C(func)
++#endif
+ 
+ void CmFastMemCopy( void* dst, const void* src, const size_t bytes )
+ {
+--- media-driver-intel-media-26.4.3.orig/media_driver/linux/common/cm/hal/osservice/cm_mem_os.h
++++ media-driver-intel-media-26.4.3/media_driver/linux/common/cm/hal/osservice/cm_mem_os.h
+@@ -26,8 +26,10 @@
+ #pragma once
+ 
+ #include <iostream>
++#ifdef CM_X86
+ #include "cpuid.h"
+ #include <smmintrin.h>
++#endif
+ 
+ typedef uintptr_t           UINT_PTR;
+ #define __fastcall
+@@ -72,9 +74,10 @@ Description:
+ \*****************************************************************************/
+ inline void Prefetch( const void* ptr )
+ {
+-    __asm__("prefetchnta 0(%0)"::"r"(ptr));
++    __builtin_prefetch(ptr, 0, 0);
+ }
+ 
++#ifdef CM_X86
+ inline bool TestSSE4_1( void )
+ {
+     bool success = true;
+@@ -136,5 +139,6 @@ inline void GetCPUID(int cpuInfo[4], int
+     }
+ #endif  //NO_EXCEPTION_HANDLING
+ }
++#endif // CM_X86
+ 
+ void CmFastMemCopyFromWC( void* dst, const void* src, const size_t bytes, CPU_INSTRUCTION_LEVEL cpuInstructionLevel );
+--- media-driver-intel-media-26.4.3.orig/media_driver/linux/common/cm/hal/osservice/cm_mem_os.cpp
++++ media-driver-intel-media-26.4.3/media_driver/linux/common/cm/hal/osservice/cm_mem_os.cpp
+@@ -33,7 +33,11 @@ typedef void(*t_CmFastMemCopyFromWC)( vo
+ 
+ #define CM_FAST_MEM_COPY_CPU_INIT_C(func)       (func ## _C)
+ #define CM_FAST_MEM_COPY_CPU_INIT_SSE4(func)    (func ## _SSE4)
++#ifdef CM_X86
+ #define CM_FAST_MEM_COPY_CPU_INIT(func)         (is_SSE4_available ? CM_FAST_MEM_COPY_CPU_INIT_SSE4(func) : CM_FAST_MEM_COPY_CPU_INIT_C(func))
++#else
++#define CM_FAST_MEM_COPY_CPU_INIT(func)         CM_FAST_MEM_COPY_CPU_INIT_C(func)
++#endif
+ 
+ void CmFastMemCopyFromWC( void* dst, const void* src, const size_t bytes, CPU_INSTRUCTION_LEVEL cpuInstructionLevel )
+ {
