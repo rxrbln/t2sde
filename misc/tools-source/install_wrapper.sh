@@ -23,7 +23,7 @@ logfile="${INSTALL_WRAPPER_LOGFILE:-/dev/null}"
 [ -z "${logfile##*/*}" -a ! -d "${logfile%/*}" ] && logfile=/dev/null
 
 command="${0##*/}"
-destination= tdir=
+destination= tdir= nodir=
 declare -a sources
 newcommand="$command"
 sources_counter=0
@@ -49,6 +49,13 @@ while [ $# -gt 0 ]; do
 	--strip)
 		[[ $command != *install ]] && newcommand="$newcommand $1"
 		;;
+	--no-target-directory)
+		nodir=T newcommand="$newcommand $1"
+		;;
+	--no-dereference)
+		[[ $command = ln ]] && nodir=${nodir:-n}
+		newcommand="$newcommand $1"
+		;;
 	--*)
 		newcommand="$newcommand $1"
 		;;
@@ -70,6 +77,13 @@ while [ $# -gt 0 ]; do
 			;;
 		s)
 			[[ $command != *install ]] && newcommand="$newcommand -$a"
+			;;
+		T)
+			nodir=T newcommand="$newcommand -$a"
+			;;
+		n)
+			[[ $command = ln ]] && nodir=${nodir:-n}
+			newcommand="$newcommand -$a"
 			;;
 		*)
 			newcommand="$newcommand -$a"
@@ -104,7 +118,9 @@ fi
 if [ -z "$destination" -o $sources_counter -eq 0 ]; then
 	echo "+ $newcommand $destination" >> $logfile
 	$newcommand "$destination" || error=$?
-elif [ -d "$destination" ]; then
+# -T, and ln -n for a symlink, do not treat the destination as a directory
+elif [ -d "$destination" -a "$nodir" != T ] &&
+     [ "$nodir" != n -o ! -L "$destination" ]; then
 	for source in "${sources[@]}"; do
 		thisdest="${destination}"
 		[ ! -d "${source//\/\///}" ] && thisdest="$thisdest/${source##*/}"
