@@ -74,7 +74,9 @@ cross-compilation, not just look plausible. Never:
    `atstage cross && var_append ...`, `pkginstalled foo || var_append ...`,
    `cond && var_append A || var_append B` instead of `if ...; then ... fi`
    blocks (only where the first statement cannot fail, and not as the last
-   command of a function, where the status matters).
+   command of a function, where the status matters). Break overlong lines
+   after the `&&`/`||`/`|`, which continue the command without an extra `\`:
+   `atstage toolchain &&` + newline + indented `var_insert cmakeopt ...`.
 7. Do not cause random white-space and new-line damage: keep the blank lines
    separating topics, give a new comment-led block its own paragraph, and end
    every package file with exactly one newline (no trailing blank line; drop
