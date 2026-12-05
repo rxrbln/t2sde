@@ -1,0 +1,120 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/glibc/hotfix-ppc-memset-cacheline.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+Use the runtime cache line size in the power4 memset instead of a
+hard-coded 128 bytes. On 64-byte line cores, e.g. NXP e5500/e6500,
+dcbz with a 128 byte stride left every other 64 bytes not zeroed,
+also corrupting .bss during ld.so loading.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+--- glibc-2.44/sysdeps/powerpc/powerpc32/power4/memset.S	2026-12-04 18:33:49.965633852 +0100
++++ glibc-2.44/sysdeps/powerpc/powerpc32/power4/memset.S	2026-12-04 18:34:19.827188350 +0100
+@@ -17,6 +17,7 @@
+    <https://www.gnu.org/licenses/>.  */
+ 
+ #include <sysdep.h>
++#include <rtld-global-offsets.h>
+ 
+ /* void * [r3] memset (void *s [r3], int c [r4], size_t n [r5]));
+    Returns 's'.
+@@ -39,8 +40,9 @@ EALIGN (memset, 5, 0)
+ #define rMEMP2	r8
+ 
+ #define rNEG64	r8	/* Constant -64 for clearing with dcbz.  */
+-#define rCLS	r8	/* Cache line size (known to be 128).  */
++#define rCLS	r8	/* Cache line size obtained from static.  */
+ #define rCLM	r9	/* Cache line size mask to check for cache alignment.  */
++#define rGOT	r9	/* Address of the Global Offset Table.  */
+ L(_memset):
+ /* Take care of case for size <= 4.  */
+ 	cmplwi	cr1, rLEN, 4
+@@ -128,16 +130,28 @@ L(cloopdone):
+ 	b	L(medium_tail2)
+ 
+ 	.align 5
+-/* Clear lines of memory in 128-byte chunks.  */
++/* Clear lines of memory in cache line sized chunks.  */
+ L(zloopstart):
+ /* If the remaining length is less the 32 bytes, don't bother getting
+ 	 the cache line size.  */
+ 	beq	L(medium)
+-	li      rCLS,128  /* cache line size is 128 */
++/* Not all cores have 128-byte lines, e.g. e5500/e6500 use 64.  */
++#ifdef PIC
++	mflr	rTMP
++	SETUP_GOT_ACCESS(rGOT,got_label)
++	addis	rGOT,rGOT,_GLOBAL_OFFSET_TABLE_-got_label@ha
++	addi	rGOT,rGOT,_GLOBAL_OFFSET_TABLE_-got_label@l
++	mtlr	rTMP
++#endif
++	__GLRO(rCLS, rGOT, _dl_cache_line_size,
++	       RTLD_GLOBAL_RO_DL_CACHE_LINE_SIZE_OFFSET)
++	cmplwi	cr1,rCLS,0
++	beq	cr1,L(nondcbz)
+ 	dcbt	0,rMEMP
++	addi	rCLM,rCLS,-1
+ L(getCacheAligned):
+ 	cmplwi	cr1,rLEN,32
+-	andi.	rTMP,rMEMP,127
++	and.	rTMP,rCLM,rMEMP
+ 	blt	cr1,L(handletail32)
+ 	beq	L(cacheAligned)
+ 	addi	rMEMP,rMEMP,32
+--- glibc-2.44/sysdeps/powerpc/powerpc64/power4/memset.S	2026-12-04 18:33:49.963633815 +0100
++++ glibc-2.44/sysdeps/powerpc/powerpc64/power4/memset.S	2026-12-04 18:34:08.678981262 +0100
+@@ -17,6 +17,12 @@
+    <https://www.gnu.org/licenses/>.  */
+ 
+ #include <sysdep.h>
++#include <rtld-global-offsets.h>
++
++	.section	".toc","aw"
++__GLRO_DEF(dl_cache_line_size)
++
++	.section	".text"
+ 
+ /* void * [r3] memset (void *s [r3], int c [r4], size_t n [r5]));
+    Returns 's'.
+@@ -29,7 +35,7 @@
+ # define MEMSET memset
+ #endif
+ 	.machine power4
+-ENTRY_TOCLESS (MEMSET, 5)
++ENTRY (MEMSET, 5)
+ 	CALL_MCOUNT 3
+ 
+ #define rTMP	r0
+@@ -135,20 +141,25 @@ L(cloopdone):
+ 	b	L(medium_tail2)
+ 
+ 	.align 5
+-/* Clear lines of memory in 128-byte chunks.  */
++/* Clear lines of memory in cache line sized chunks.  */
+ L(zloopstart):
+ /* If the remaining length is less the 32 bytes, don't bother getting
+ 	 the cache line size.  */
+ 	beq	L(medium)
+-	li      rCLS,128  /* cache line size is 128 */
++/* Not all 64-bit cores have 128-byte lines, e.g. e5500/e6500 use 64.  */
++	__GLRO (rCLS, dl_cache_line_size,
++		RTLD_GLOBAL_RO_DL_CACHE_LINE_SIZE_OFFSET)
++	cmpldi	cr1,rCLS,0
++	beq	cr1,L(nondcbz)
+ 
+-/* Now we know the cache line size, and it is not 32-bytes, but
++/* Now we know the cache line size, but
+ 	 we may not yet be aligned to the cache line. May have a partial
+ 	 line to fill, so touch it 1st.  */
+ 	dcbt	0,rMEMP
++	addi	rCLM,rCLS,-1
+ L(getCacheAligned):
+ 	cmpldi	cr1,rLEN,32
+-	andi.	rTMP,rMEMP,127
++	and.	rTMP,rCLM,rMEMP
+ 	blt	cr1,L(handletail32)
+ 	beq	L(cacheAligned)
+ 	addi	rMEMP,rMEMP,32
