@@ -1,0 +1,330 @@
+  arch/powerpc/platforms/cell/interrupt.c:360:20: error: implicit declaration of function 'irq_domain_add_linear'
+  BUG: Unable to handle kernel data access at 0xfd4903a64e800400
+  NIP [c00000000005501c] unmap_kernel_page+0x15c/0x1b0
+  [c000000002143c20] [c000000000ec579c] ioremap_legacy_serial_console+0xa8/0xd8
+
+Fixes on top of hotfix-ppc64-cell-blade-1-restore.patch.  Update the
+restored code to the current irqdomain, MSI address mask, page allocator,
+genirq flow helper and timer APIs.  Boot fixes found on an IBM,0789-384
+blade: skip the RTAS udbg console in real mode (rtas_call() warning),
+test the MPIC dcr-reg property for presence, unmap early fixmap entries
+that are only bolted into the hash table (the oops above, from
+early_iounmap() of the Axon UART), and keep hvc_rtas/hvc_udbg from taking
+the console when the firmware console is a serial port (garbage via RTAS,
+which drives the other UART, and every line printed twice via udbg).
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+diff --git linux-7.3/arch/powerpc/kernel/rtas.c linux-7.3/arch/powerpc/kernel/rtas.c
+index 2f643a6b6cd3..0c63b8b2b1a7 100644
+--- linux-7.3/arch/powerpc/kernel/rtas.c
++++ linux-7.3/arch/powerpc/kernel/rtas.c
+@@ -831,11 +831,17 @@ void __init udbg_init_rtas_panel(void)
+ static unsigned int rtas_putchar_token = RTAS_UNKNOWN_SERVICE;
+ static unsigned int rtas_getchar_token = RTAS_UNKNOWN_SERVICE;
+ 
++/* rtas_call() needs the MMU on, early_setup() still runs in real mode */
++static bool udbg_rtascon_usable(void)
++{
++	return rtas.base && (mfmsr() & (MSR_IR | MSR_DR)) == (MSR_IR | MSR_DR);
++}
++
+ static void udbg_rtascon_putc(char c)
+ {
+ 	int tries;
+ 
+-	if (!rtas.base)
++	if (!udbg_rtascon_usable())
+ 		return;
+ 
+ 	/* Add CRs before LFs */
+@@ -854,7 +860,7 @@ static int udbg_rtascon_getc_poll(void)
+ {
+ 	int c;
+ 
+-	if (!rtas.base)
++	if (!udbg_rtascon_usable())
+ 		return -1;
+ 
+ 	if (rtas_call(rtas_getchar_token, 0, 2, &c))
+diff --git linux-7.3/arch/powerpc/mm/pgtable.c linux-7.3/arch/powerpc/mm/pgtable.c
+index a9be337be3e4..f534c351943c 100644
+--- linux-7.3/arch/powerpc/mm/pgtable.c
++++ linux-7.3/arch/powerpc/mm/pgtable.c
+@@ -238,11 +238,19 @@ void set_pte_at_unchecked(struct mm_struct *mm, unsigned long addr,
+ 
+ void unmap_kernel_page(unsigned long va)
+ {
+-	pmd_t *pmdp = pmd_off_k(va);
+-	pte_t *ptep = pte_offset_kernel(pmdp, va);
++	pte_t *ptep = find_init_mm_pte(va, NULL);
+ 
+-	pte_clear(&init_mm, va, ptep);
+-	flush_tlb_kernel_range(va, va + PAGE_SIZE);
++	if (ptep && !pte_none(*ptep)) {
++		pte_clear(&init_mm, va, ptep);
++		flush_tlb_kernel_range(va, va + PAGE_SIZE);
++		return;
++	}
++#ifdef CONFIG_PPC_64S_HASH_MMU
++	/* mapped before slab was up: only bolted into the hash table */
++	if (!radix_enabled())
++		htab_remove_mapping(va, va + PAGE_SIZE, mmu_io_psize,
++				    mmu_kernel_ssize);
++#endif
+ }
+ 
+ /*
+diff --git linux-7.3/arch/powerpc/platforms/cell/axon_msi.c linux-7.3/arch/powerpc/platforms/cell/axon_msi.c
+index d243f7fd8982..132bdf80b3c1 100644
+--- linux-7.3/arch/powerpc/platforms/cell/axon_msi.c
++++ linux-7.3/arch/powerpc/platforms/cell/axon_msi.c
+@@ -12,6 +12,7 @@
+ #include <linux/export.h>
+ #include <linux/slab.h>
+ #include <linux/debugfs.h>
++#include <linux/dma-mapping.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
+@@ -210,7 +211,7 @@ static int setup_msi_msg_address(struct pci_dev *dev, struct msi_msg *msg)
+ 	}
+ 
+ 	for (; dn; dn = of_get_next_parent(dn)) {
+-		if (!dev->no_64bit_msi) {
++		if (dev->msi_addr_mask == DMA_BIT_MASK(64)) {
+ 			prop = of_get_property(dn, "msi-address-64", &len);
+ 			if (prop)
+ 				break;
+@@ -376,7 +377,8 @@ static int axon_msi_probe(struct platform_device *device)
+ 	memset(msic->fifo_virt, 0xff, MSIC_FIFO_SIZE_BYTES);
+ 
+ 	/* We rely on being able to stash a virq in a u16, so limit irqs to < 65536 */
+-	msic->irq_domain = irq_domain_add_nomap(dn, 65536, &msic_host_ops, msic);
++	msic->irq_domain = irq_domain_create_nomap(of_fwnode_handle(dn), 65536,
++						   &msic_host_ops, msic);
+ 	if (!msic->irq_domain) {
+ 		printk(KERN_ERR "axon_msi: couldn't allocate irq_domain for %pOF\n",
+ 		       dn);
+diff --git linux-7.3/arch/powerpc/platforms/cell/interrupt.c linux-7.3/arch/powerpc/platforms/cell/interrupt.c
+index 03ee8152ee97..1244b60cd2d1 100644
+--- linux-7.3/arch/powerpc/platforms/cell/interrupt.c
++++ linux-7.3/arch/powerpc/platforms/cell/interrupt.c
+@@ -138,7 +138,7 @@ static unsigned int iic_get_irq(void)
+ 		in_be64((u64 __iomem *) &iic->regs->pending_destr);
+ 	if (!(pending.flags & CBE_IIC_IRQ_VALID))
+ 		return 0;
+-	virq = irq_linear_revmap(iic_host, iic_pending_to_hwnum(pending));
++	virq = irq_find_mapping(iic_host, iic_pending_to_hwnum(pending));
+ 	if (!virq)
+ 		return 0;
+ 	iic->eoi_stack[++iic->eoi_ptr] = pending.prio;
+@@ -357,10 +357,10 @@ static int __init setup_iic(void)
+ void __init iic_init_IRQ(void)
+ {
+ 	/* Setup an irq host data structure */
+-	iic_host = irq_domain_add_linear(NULL, IIC_SOURCE_COUNT, &iic_host_ops,
++	iic_host = irq_domain_create_linear(NULL, IIC_SOURCE_COUNT, &iic_host_ops,
+ 					 NULL);
+ 	BUG_ON(iic_host == NULL);
+-	irq_set_default_host(iic_host);
++	irq_set_default_domain(iic_host);
+ 
+ 	/* Discover and initialize iics */
+ 	if (setup_iic() < 0)
+diff --git linux-7.3/arch/powerpc/platforms/cell/ras.c linux-7.3/arch/powerpc/platforms/cell/ras.c
+index f6b87926530c..cc72fce03b7c 100644
+--- linux-7.3/arch/powerpc/platforms/cell/ras.c
++++ linux-7.3/arch/powerpc/platforms/cell/ras.c
+@@ -119,9 +119,9 @@ static int __init cbe_ptcal_enable_on_node(int nid, int order)
+ 
+ 	area->nid = nid;
+ 	area->order = order;
+-	area->pages = __alloc_pages_node(area->nid,
+-						GFP_KERNEL|__GFP_THISNODE,
+-						area->order);
++	area->pages = alloc_pages_node(area->nid,
++				      GFP_KERNEL|__GFP_THISNODE,
++				      area->order);
+ 
+ 	if (!area->pages) {
+ 		printk(KERN_WARNING "%s: no page on node %d\n",
+diff --git linux-7.3/arch/powerpc/platforms/cell/spider-pic.c linux-7.3/arch/powerpc/platforms/cell/spider-pic.c
+index 11df737c8c6a..a1ccafc8dda8 100644
+--- linux-7.3/arch/powerpc/platforms/cell/spider-pic.c
++++ linux-7.3/arch/powerpc/platforms/cell/spider-pic.c
+@@ -282,8 +282,9 @@ static void __init spider_init_one(struct device_node *of_node, int chip,
+ 		panic("spider_pic: can't map registers !");
+ 
+ 	/* Allocate a host */
+-	pic->host = irq_domain_add_linear(of_node, SPIDER_SRC_COUNT,
+-					  &spider_host_ops, pic);
++	pic->host = irq_domain_create_linear(of_fwnode_handle(of_node),
++					     SPIDER_SRC_COUNT,
++					     &spider_host_ops, pic);
+ 	if (pic->host == NULL)
+ 		panic("spider_pic: can't allocate irq host !");
+ 
+diff --git linux-7.3/arch/powerpc/sysdev/mpic.c linux-7.3/arch/powerpc/sysdev/mpic.c
+index 257886ec3f70..d3c250905290 100644
+--- linux-7.3/arch/powerpc/sysdev/mpic.c
++++ linux-7.3/arch/powerpc/sysdev/mpic.c
+@@ -1250,7 +1250,7 @@ struct mpic * __init mpic_alloc(struct device_node *node,
+ 	/* Pick the physical address from the device tree if unspecified */
+ 	if (!phys_addr) {
+ 		/* Check if it is DCR-based */
+-		if (of_property_read_bool(node, "dcr-reg")) {
++		if (of_property_present(node, "dcr-reg")) {
+ 			flags |= MPIC_USES_DCR;
+ 		} else {
+ 			struct resource r;
+diff --git linux-7.3/drivers/net/ethernet/toshiba/spider_net.c linux-7.3/drivers/net/ethernet/toshiba/spider_net.c
+index a4937c18d7cb..f8bf77274e8c 100644
+--- linux-7.3/drivers/net/ethernet/toshiba/spider_net.c
++++ linux-7.3/drivers/net/ethernet/toshiba/spider_net.c
+@@ -912,7 +912,7 @@ spider_net_xmit(struct sk_buff *skb, struct net_device *netdev)
+ static void
+ spider_net_cleanup_tx_ring(struct timer_list *t)
+ {
+-	struct spider_net_card *card = from_timer(card, t, tx_timer);
++	struct spider_net_card *card = timer_container_of(card, t, tx_timer);
+ 	if ((spider_net_release_tx_chain(card, 0) != 0) &&
+ 	    (card->netdev->flags & IFF_UP)) {
+ 		spider_net_kick_tx_dma(card);
+@@ -1335,7 +1335,7 @@ spider_net_link_reset(struct net_device *netdev)
+ 
+ 	struct spider_net_card *card = netdev_priv(netdev);
+ 
+-	del_timer_sync(&card->aneg_timer);
++	timer_delete_sync(&card->aneg_timer);
+ 
+ 	/* clear interrupt, block further interrupts */
+ 	spider_net_write_reg(card, SPIDER_NET_GMACST,
+@@ -1974,7 +1974,7 @@ spider_net_open(struct net_device *netdev)
+ alloc_rx_failed:
+ 	spider_net_free_chain(card, &card->tx_chain);
+ alloc_tx_failed:
+-	del_timer_sync(&card->aneg_timer);
++	timer_delete_sync(&card->aneg_timer);
+ init_firmware_failed:
+ 	return result;
+ }
+@@ -1985,7 +1985,7 @@ spider_net_open(struct net_device *netdev)
+  */
+ static void spider_net_link_phy(struct timer_list *t)
+ {
+-	struct spider_net_card *card = from_timer(card, t, aneg_timer);
++	struct spider_net_card *card = timer_container_of(card, t, aneg_timer);
+ 	struct mii_phy *phy = &card->phy;
+ 
+ 	/* if link didn't come up after SPIDER_NET_ANEG_TIMEOUT tries, setup phy again */
+@@ -2134,8 +2134,8 @@ spider_net_stop(struct net_device *netdev)
+ 	napi_disable(&card->napi);
+ 	netif_carrier_off(netdev);
+ 	netif_stop_queue(netdev);
+-	del_timer_sync(&card->tx_timer);
+-	del_timer_sync(&card->aneg_timer);
++	timer_delete_sync(&card->tx_timer);
++	timer_delete_sync(&card->aneg_timer);
+ 
+ 	spider_net_disable_interrupts(card);
+ 
+diff --git linux-7.3/drivers/tty/hvc/hvc_rtas.c linux-7.3/drivers/tty/hvc/hvc_rtas.c
+index a0b90275b37f..4f7bbad1407d 100644
+--- linux-7.3/drivers/tty/hvc/hvc_rtas.c
++++ linux-7.3/drivers/tty/hvc/hvc_rtas.c
+@@ -19,6 +19,7 @@
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/moduleparam.h>
++#include <linux/of.h>
+ #include <linux/types.h>
+ 
+ #include <asm/irq.h>
+@@ -104,6 +105,10 @@ static int __init hvc_rtas_console_init(void)
+ 		return -EIO;
+ 
+ 	hvc_instantiate(hvc_rtas_cookie, 0, &hvc_rtas_get_put_ops);
++	/* RTAS drives another UART than the firmware console (Cell blades) */
++	if (of_stdout && of_node_is_type(of_stdout, "serial") &&
++	    !of_property_present(of_stdout, "used-by-rtas"))
++		return 0;
+ 	add_preferred_console("hvc", 0, NULL);
+ 
+ 	return 0;
+diff --git linux-7.3/drivers/tty/hvc/hvc_udbg.c linux-7.3/drivers/tty/hvc/hvc_udbg.c
+index fdc2699b78dc..05f5228a16f1 100644
+--- linux-7.3/drivers/tty/hvc/hvc_udbg.c
++++ linux-7.3/drivers/tty/hvc/hvc_udbg.c
+@@ -10,6 +10,7 @@
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/moduleparam.h>
++#include <linux/of.h>
+ #include <linux/types.h>
+ #include <linux/irq.h>
+ 
+@@ -76,6 +77,9 @@ static int __init hvc_udbg_console_init(void)
+ 		return -ENODEV;
+ 
+ 	hvc_instantiate(0, 0, &hvc_udbg_ops);
++	/* a firmware console UART gets its own tty driver, do not print twice */
++	if (of_stdout && of_node_is_type(of_stdout, "serial"))
++		return 0;
+ 	add_preferred_console("hvc", 0, NULL);
+ 
+ 	return 0;
+diff --git linux-7.3/kernel/irq/chip.c linux-7.3/kernel/irq/chip.c
+index de71ed574168..18b07299cb5a 100644
+--- linux-7.3/kernel/irq/chip.c
++++ linux-7.3/kernel/irq/chip.c
+@@ -874,38 +874,24 @@ void handle_edge_eoi_irq(struct irq_desc *desc)
+ {
+ 	struct irq_chip *chip = irq_desc_get_chip(desc);
+ 
+-	raw_spin_lock(&desc->lock);
+-
+-	desc->istate &= ~(IRQS_REPLAY | IRQS_WAITING);
+-
+-	if (!irq_may_run(desc)) {
+-		desc->istate |= IRQS_PENDING;
+-		goto out_eoi;
+-	}
++	guard(raw_spinlock)(&desc->lock);
+ 
+-	/*
+-	 * If its disabled or no action available then mask it and get
+-	 * out of here.
+-	 */
+-	if (irqd_irq_disabled(&desc->irq_data) || !desc->action) {
++	if (!irq_can_handle(desc)) {
+ 		desc->istate |= IRQS_PENDING;
+-		goto out_eoi;
+-	}
+-
+-	kstat_incr_irqs_this_cpu(desc);
++	} else {
++		kstat_incr_irqs_this_cpu(desc);
+ 
+-	do {
+-		if (unlikely(!desc->action))
+-			goto out_eoi;
++		do {
++			if (unlikely(!desc->action))
++				break;
+ 
+-		handle_irq_event(desc);
++			handle_irq_event(desc);
+ 
+-	} while ((desc->istate & IRQS_PENDING) &&
+-		 !irqd_irq_disabled(&desc->irq_data));
++		} while ((desc->istate & IRQS_PENDING) &&
++			 !irqd_irq_disabled(&desc->irq_data));
++	}
+ 
+-out_eoi:
+ 	chip->irq_eoi(&desc->irq_data);
+-	raw_spin_unlock(&desc->lock);
+ }
+ #endif
+ 
