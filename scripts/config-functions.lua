@@ -163,7 +163,7 @@ function pkgremove(...)
 end
 
 function pkgcheck(pattern, mode)
-   -- split the pattern seperated by "|"
+   -- split the pattern separated by "|"
    p = {}
    for x in string.gmatch(pattern, "[^|]+") do
       p[#p+1] = x
