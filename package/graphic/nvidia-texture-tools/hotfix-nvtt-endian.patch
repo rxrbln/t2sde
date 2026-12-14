@@ -1,0 +1,1062 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/nvidia-texture-tools/hotfix-nvtt-endian.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+Make NVTT byte order independent
+
+The nvidia-texture-tools sources assume a little-endian machine in
+several places:
+
+  * The endian detection of the posh library checks for the
+    __ORDER_LITTLE_ENDIAN__ macro, which is also defined on
+    big-endian machines, so the byte order is detected wrongly.
+
+  * The color types store their components in bit fields, whose
+    layout depends on the byte order of the machine, so the
+    numeric value of the color is wrong on big-endian machines.
+    The icbc library, which is used by the DXT1 compressor, has
+    its own copy of these types.
+
+  * The DDS files are written in the native byte order instead
+    of the little-endian byte order the format requires, and
+    the compressed blocks are not converted either.
+
+  * The index permutation of the cluster fit of the squish
+    library is computed with a loop that is bounded by the
+    number of distinct colors.  Recent GCC versions compute
+    the wrong upper bound for that loop and drop its last
+    iteration, which corrupts one pixel index per block.
+
+This patch fixes all of that, and makes the build work when
+cross compiling for a big-endian target.
+
+diff -ruN a/cmake/OptimalOptions.cmake b/cmake/OptimalOptions.cmake
+--- a/cmake/OptimalOptions.cmake
++++ b/cmake/OptimalOptions.cmake	2026-12-11 03:08:24.212812726 +0100
+@@ -1,7 +1,8 @@
+ 
+ # Set optimal options for gcc:
+ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+-	SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native")
++	# Do not use -march=native: it does not work when cross compiling and
++	# it makes the resulting binaries depend on the build machine.
+ 	SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
+ ENDIF()
+ 
+diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt	2026-12-11 03:08:24.212783223 +0100
+@@ -11,7 +11,9 @@
+ if(COMPILER_SUPPORTS_CXX11)
+     set(CMAKE_CXX_STANDARD 11)
+     set(CMAKE_CXX_STANDARD_REQUIRED ON)
+-    set(CMAKE_CXX_EXTENSIONS OFF)
++    # The GNU extensions are needed for the Altivec code of squish: in
++    # strict ANSI mode the "vector" type specifier is not available.
++    set(CMAKE_CXX_EXTENSIONS ON)
+ else()
+     message(FATAL_ERROR "The compiler ${CMAKE_CXX_COMPILER} has no C++11 support. Please use a different C++ compiler.")
+ endif()
+diff -ruN a/extern/CMakeLists.txt b/extern/CMakeLists.txt
+--- a/extern/CMakeLists.txt
++++ b/extern/CMakeLists.txt	2026-12-11 03:08:24.212872363 +0100
+@@ -7,5 +7,16 @@
+ 
+ ADD_SUBDIRECTORY(libsquish-1.15)
+ 
+-ADD_SUBDIRECTORY(CMP_Core)
++# The CMP_Core library uses x86 SIMD intrinsics, so it can only be built
++# on x86 processors.  It is only used by the test programs.
++INCLUDE(CheckCXXSourceCompiles)
++SET(CMAKE_REQUIRED_FLAGS "-msse2")
++CHECK_CXX_SOURCE_COMPILES("
++#include <xmmintrin.h>
++int main() { __m128 a = _mm_setzero_ps(); return _mm_movemask_ps(a); }"
++	CMP_CORE_X86_INTRINSICS)
++UNSET(CMAKE_REQUIRED_FLAGS)
++IF (CMP_CORE_X86_INTRINSICS)
++	ADD_SUBDIRECTORY(CMP_Core)
++ENDIF (CMP_CORE_X86_INTRINSICS)
+ 
+diff -ruN a/extern/libsquish-1.15/CMakeLists.txt b/extern/libsquish-1.15/CMakeLists.txt
+--- a/extern/libsquish-1.15/CMakeLists.txt
++++ b/extern/libsquish-1.15/CMakeLists.txt	2026-12-11 03:08:24.212846435 +0100
+@@ -35,7 +35,16 @@
+     SET(CMAKE_OSX_ARCHITECTURES "i386;ppc")
+ ELSE (CMAKE_GENERATOR STREQUAL "Xcode")
+     IF (BUILD_SQUISH_WITH_SSE2 AND NOT WIN32)
+-        ADD_DEFINITIONS(-DSQUISH_USE_SSE=2 -msse2)
++        # SSE2 is only available on x86, and the flag is not understood by
++        # other architectures.
++        CHECK_CXX_COMPILER_FLAG("-msse2" COMPILER_SUPPORTS_SSE2)
++        IF (COMPILER_SUPPORTS_SSE2)
++            ADD_DEFINITIONS(-DSQUISH_USE_SSE=2 -msse2)
++        ELSE ()
++            # config.h enables SSE2 by default, so it has to be disabled
++            # explicitly on other architectures.
++            ADD_DEFINITIONS(-DSQUISH_USE_SSE=0)
++        ENDIF (COMPILER_SUPPORTS_SSE2)
+     ENDIF (BUILD_SQUISH_WITH_SSE2 AND NOT WIN32)
+     IF (BUILD_SQUISH_WITH_ALTIVEC AND NOT WIN32)
+         ADD_DEFINITIONS(-DSQUISH_USE_ALTIVEC=1 -maltivec)
+diff -ruN a/extern/poshlib/posh.h b/extern/poshlib/posh.h
+--- a/extern/poshlib/posh.h
++++ b/extern/poshlib/posh.h	2026-12-11 03:08:21.848193366 +0100
+@@ -695,9 +695,17 @@
+ ** As a sanity check, we also do this with operating systems we know are
+ ** little endian, such as Windows.  Some processors are bi-endian, such as 
+ ** the MIPS series, so we have to be careful about those.
++**
++** Compilers that provide the predefined byte order macros take precedence,
++** because they are the only reliable source of information.  Note that
++** __ORDER_LITTLE_ENDIAN__ is defined on big endian systems as well, so it
++** must not be tested on its own.
+ ** ----------------------------------------------------------------------------
+ */
+-#if defined POSH_CPU_X86 || defined POSH_CPU_AXP || defined POSH_CPU_STRONGARM || defined POSH_CPU_AARCH64 || defined POSH_OS_WIN32 || defined POSH_OS_WINCE || defined __MIPSEL__ || defined __ORDER_LITTLE_ENDIAN__ || defined POSH_CPU_E2K
++#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++#  define POSH_ENDIAN_STRING "little"
++#  define POSH_LITTLE_ENDIAN 1
++#elif defined POSH_CPU_X86 || defined POSH_CPU_AXP || defined POSH_CPU_STRONGARM || defined POSH_CPU_AARCH64 || defined POSH_OS_WIN32 || defined POSH_OS_WINCE || defined __MIPSEL__ || defined POSH_CPU_E2K
+ #  define POSH_ENDIAN_STRING "little"
+ #  define POSH_LITTLE_ENDIAN 1
+ #else
+diff -ruN a/src/nvimage/BlockDXT.cpp b/src/nvimage/BlockDXT.cpp
+--- a/src/nvimage/BlockDXT.cpp
++++ b/src/nvimage/BlockDXT.cpp	2026-12-11 03:08:21.851443965 +0100
+@@ -210,7 +210,7 @@
+     // Write color block.
+     for( uint j = 0; j < 4; j++ ) {
+         for( uint i = 0; i < 4; i++ ) {
+-            uint idx = (row[j] >> (2 * i)) & 3;
++            uint idx = (indices >> (2 * (4 * j + i))) & 3;
+             block->color(i, j) = color_array[idx];
+         }
+     }	
+@@ -227,7 +227,7 @@
+     // Write color block.
+     for( uint j = 0; j < 4; j++ ) {
+         for( uint i = 0; i < 4; i++ ) {
+-            uint idx = (row[j] >> (2 * i)) & 3;
++            uint idx = (indices >> (2 * (4 * j + i))) & 3;
+             block->color(i, j) = color_array[idx];
+         }
+     }
+@@ -241,6 +241,16 @@
+     }
+ }
+ 
++/// Swap the byte order of the block, converting between the native
++/// representation and the little-endian representation used by the DDS file
++/// format. The conversion is its own inverse.
++void BlockDXT1::swapBytes()
++{
++    col0.u = POSH_LittleU16(col0.u);
++    col1.u = POSH_LittleU16(col1.u);
++    indices = POSH_LittleU32(indices);
++}
++
+ 
+ /// Flip DXT1 block vertically.
+ inline void BlockDXT1::flip4()
+@@ -314,6 +324,22 @@
+     swap(row[0], row[1]);
+ }
+ 
++/// Swap the byte order of the block, converting between the native
++/// representation and the little-endian representation used by the DDS file
++/// format. The conversion is its own inverse.
++void AlphaBlockDXT3::swapBytes()
++{
++#if !NV_LITTLE_ENDIAN
++    // The DXT format stores two 4-bit alpha values per byte, the first one
++    // in the low nibble, while big-endian systems store them the other way
++    // round.
++    uint8 * bytes = (uint8 *)this;
++    for (int i = 0; i < 8; i++) {
++        bytes[i] = (uint8)((bytes[i] >> 4) | (bytes[i] << 4));
++    }
++#endif
++}
++
+ /// Flip DXT3 block vertically.
+ void BlockDXT3::flip4()
+ {
+@@ -328,6 +354,15 @@
+     color.flip2();
+ }
+ 
++/// Swap the byte order of the block, converting between the native
++/// representation and the little-endian representation used by the DDS file
++/// format. The conversion is its own inverse.
++void BlockDXT3::swapBytes()
++{
++    alpha.swapBytes();
++    color.swapBytes();
++}
++
+ 
+ /*----------------------------------------------------------------------------
+ BlockDXT5
+@@ -472,6 +507,14 @@
+     *b = tmp;
+ }
+ 
++/// Swap the byte order of the block, converting between the native
++/// representation and the little-endian representation used by the DDS file
++/// format. The conversion is its own inverse.
++void AlphaBlockDXT5::swapBytes()
++{
++    u = POSH_LittleU64(u);
++}
++
+ void BlockDXT5::decodeBlock(ColorBlock * block, bool d3d9/*= false*/) const
+ {
+     nvDebugCheck(block != NULL);
+@@ -508,6 +551,15 @@
+     color.flip2();
+ }
+ 
++/// Swap the byte order of the block, converting between the native
++/// representation and the little-endian representation used by the DDS file
++/// format. The conversion is its own inverse.
++void BlockDXT5::swapBytes()
++{
++    alpha.swapBytes();
++    color.swapBytes();
++}
++
+ 
+ /// Decode ATI1 block.
+ void BlockATI1::decodeBlock(ColorBlock * block, bool d3d9/*= false*/) const
+@@ -537,6 +589,14 @@
+     alpha.flip2();
+ }
+ 
++/// Swap the byte order of the block, converting between the native
++/// representation and the little-endian representation used by the DDS file
++/// format. The conversion is its own inverse.
++void BlockATI1::swapBytes()
++{
++    alpha.swapBytes();
++}
++
+ 
+ /// Decode ATI2 block.
+ void BlockATI2::decodeBlock(ColorBlock * block, bool d3d9/*= false*/) const
+@@ -577,6 +637,15 @@
+     y.flip2();
+ }
+ 
++/// Swap the byte order of the block, converting between the native
++/// representation and the little-endian representation used by the DDS file
++/// format. The conversion is its own inverse.
++void BlockATI2::swapBytes()
++{
++    x.swapBytes();
++    y.swapBytes();
++}
++
+ 
+ void BlockCTX1::evaluatePalette(Color32 color_array[4]) const
+ {
+@@ -690,13 +759,18 @@
+ Stream & nv::operator<<(Stream & stream, BlockDXT1 & block)
+ {
+     stream << block.col0.u << block.col1.u;
+-    stream.serialize(&block.indices, sizeof(block.indices));
++    stream << block.indices;
+     return stream;
+ }
+ 
+ Stream & nv::operator<<(Stream & stream, AlphaBlockDXT3 & block)
+ {
++    // The block is stored in the layout used by the DXT file format, which
++    // differs from the in-memory layout on big-endian systems. The
++    // conversion is its own inverse, so it is applied in both directions.
++    block.swapBytes();
+     stream.serialize(&block, sizeof(block));
++    block.swapBytes();
+     return stream;
+ }
+ 
+@@ -707,7 +781,12 @@
+ 
+ Stream & nv::operator<<(Stream & stream, AlphaBlockDXT5 & block)
+ {
++    // The block is stored in the layout used by the DXT file format, which
++    // differs from the in-memory layout on big-endian systems. The
++    // conversion is its own inverse, so it is applied in both directions.
++    block.swapBytes();
+     stream.serialize(&block, sizeof(block));
++    block.swapBytes();
+     return stream;
+ }
+ 
+diff -ruN a/src/nvimage/BlockDXT.h b/src/nvimage/BlockDXT.h
+--- a/src/nvimage/BlockDXT.h
++++ b/src/nvimage/BlockDXT.h	2026-12-11 03:08:21.851551080 +0100
+@@ -64,6 +64,11 @@
+ 
+         void flip4();
+         void flip2();
++
++        /// Convert the block between the native representation and the
++        /// little-endian representation used by the DDS file format.
++        /// This is a no-op on little-endian systems.
++        void swapBytes();
+     };
+ 
+     /// Return true if the block uses four color mode, false otherwise.
+@@ -102,6 +107,11 @@
+ 
+         void flip4();
+         void flip2();
++
++        /// Convert the block between the native representation and the
++        /// little-endian representation used by the DDS file format.
++        /// This is a no-op on little-endian systems.
++        void swapBytes();
+     };
+ 
+ 
+@@ -116,6 +126,11 @@
+ 
+         void flip4();
+         void flip2();
++
++        /// Convert the block between the native representation and the
++        /// little-endian representation used by the DDS file format.
++        /// This is a no-op on little-endian systems.
++        void swapBytes();
+     };
+ 
+ 
+@@ -124,6 +139,7 @@
+     {
+         union {
+             struct {
++#if NV_LITTLE_ENDIAN
+                 uint64 alpha0 : 8;	// 8
+                 uint64 alpha1 : 8;	// 16
+                 uint64 bits0 : 3;	// 3 - 19
+@@ -142,6 +158,30 @@
+                 uint64 bitsD : 3;	// 42 - 58
+                 uint64 bitsE : 3;	// 45 - 61
+                 uint64 bitsF : 3;	// 48 - 64
++#else
++                // Big-endian compilers allocate bit-fields starting at the
++                // most significant bit, so the fields are declared in reverse
++                // order to keep every value in the same bits as on little-endian
++                // systems.
++                uint64 bitsF : 3;	// 48 - 64
++                uint64 bitsE : 3;	// 45 - 61
++                uint64 bitsD : 3;	// 42 - 58
++                uint64 bitsC : 3;	// 39 - 55
++                uint64 bitsB : 3;	// 36 - 52
++                uint64 bitsA : 3; 	// 33 - 49
++                uint64 bits9 : 3; 	// 30 - 46
++                uint64 bits8 : 3;	// 27 - 43
++                uint64 bits7 : 3;	// 24 - 40
++                uint64 bits6 : 3;	// 21 - 37
++                uint64 bits5 : 3;	// 18 - 34
++                uint64 bits4 : 3;	// 15 - 31
++                uint64 bits3 : 3;	// 12 - 28
++                uint64 bits2 : 3; 	// 9 - 25
++                uint64 bits1 : 3; 	// 6 - 22
++                uint64 bits0 : 3;	// 3 - 19
++                uint64 alpha1 : 8;	// 16
++                uint64 alpha0 : 8;	// 8
++#endif
+             };
+             uint64 u;
+         };
+@@ -159,6 +199,11 @@
+ 
+         void flip4();
+         void flip2();
++
++        /// Convert the block between the native representation and the
++        /// little-endian representation used by the DDS file format.
++        /// This is a no-op on little-endian systems.
++        void swapBytes();
+     };
+ 
+ 
+@@ -173,6 +218,11 @@
+ 
+         void flip4();
+         void flip2();
++
++        /// Convert the block between the native representation and the
++        /// little-endian representation used by the DDS file format.
++        /// This is a no-op on little-endian systems.
++        void swapBytes();
+     };
+ 
+     /// ATI1 block.
+@@ -184,6 +234,11 @@
+ 
+         void flip4();
+         void flip2();
++
++        /// Convert the block between the native representation and the
++        /// little-endian representation used by the DDS file format.
++        /// This is a no-op on little-endian systems.
++        void swapBytes();
+     };
+ 
+     /// ATI2 block.
+@@ -196,6 +251,11 @@
+ 
+         void flip4();
+         void flip2();
++
++        /// Convert the block between the native representation and the
++        /// little-endian representation used by the DDS file format.
++        /// This is a no-op on little-endian systems.
++        void swapBytes();
+     };
+ 
+     /// CTX1 block.
+diff -ruN a/src/nvimage/ColorBlock.cpp b/src/nvimage/ColorBlock.cpp
+--- a/src/nvimage/ColorBlock.cpp
++++ b/src/nvimage/ColorBlock.cpp	2026-12-11 03:08:21.852503863 +0100
+@@ -119,6 +119,18 @@
+     return 0;
+ }
+ 
++void ColorBlock::copyToBGRA(uint8 * dst) const
++{
++    for (int i = 0; i < 16; i++)
++    {
++        const Color32 & c = m_color[i];
++        dst[4 * i + 0] = c.b;
++        dst[4 * i + 1] = c.g;
++        dst[4 * i + 2] = c.r;
++        dst[4 * i + 3] = c.a;
++    }
++}
++
+ void ColorBlock::swizzle(uint x, uint y, uint z, uint w)
+ {
+     for (int i = 0; i < 16; i++)
+@@ -682,12 +694,17 @@
+ {
+     nvCheck(channel >= 0 && channel < 4);
+ 
+-    // Colors are in BGRA format.
+-    if (channel == 0) channel = 2;
+-    else if (channel == 2) channel = 0;
+-
++    // Colors are in BGRA format. The components are accessed by name, because
++    // the order of the component array depends on the byte order of the
++    // system.
+     for (int i = 0; i < 16; i++) {
+-        alpha[i] = src.color(i).component[channel];
++        const Color32 & c = src.color(i);
++        switch (channel) {
++            case 0: alpha[i] = c.r; break;
++            case 1: alpha[i] = c.g; break;
++            case 2: alpha[i] = c.b; break;
++            default: alpha[i] = c.a; break;
++        }
+         weights[i] = 1.0f;
+     }
+ }
+diff -ruN a/src/nvimage/ColorBlock.h b/src/nvimage/ColorBlock.h
+--- a/src/nvimage/ColorBlock.h
++++ b/src/nvimage/ColorBlock.h	2026-12-11 03:08:21.852573472 +0100
+@@ -26,6 +26,11 @@
+         bool hasAlpha() const;
+ 
+ 
++        /// Copy the colors of the block into a buffer of 16 BGRA pixels.
++        /// This is the layout expected by the squish compressor, and it is
++        /// independent of the byte order of the system.
++        void copyToBGRA(uint8 * dst) const;
++
+         // Accessors
+         const Color32 * colors() const;
+ 
+diff -ruN a/src/nvimage/ImageIO.cpp b/src/nvimage/ImageIO.cpp
+--- a/src/nvimage/ImageIO.cpp
++++ b/src/nvimage/ImageIO.cpp	2026-12-11 03:08:24.212740482 +0100
+@@ -845,12 +845,19 @@
+     png_read_end(png_ptr, info_ptr);
+     png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+ 
+-    // RGBA to BGRA.
++    // RGBA to BGRA. The pixels were read as raw RGBA bytes, so the
++    // components are taken from the byte buffer instead of from the
++    // Color32 union, whose layout depends on the byte order of the system.
+     uint num = width * height;
+     for(uint i = 0; i < num; i++)
+     {
+-        Color32 c = img->pixel(i);
+-        img->pixel(i) = Color32(c.b, c.g, c.r, c.a);
++        const uint8 * src = pixels + 4 * i;
++        Color32 c;
++        c.r = src[0];
++        c.g = src[1];
++        c.b = src[2];
++        c.a = src[3];
++        img->pixel(i) = c;
+     }
+ 
+     // Compute alpha channel if needed.
+@@ -1775,8 +1782,16 @@
+         int count = w * h;
+         for (int i = 0; i < count; ++i) {
+         //parallel_for(count, 128, [&](int i) {
++            // The pixels were read as raw RGBA bytes, so the components
++            // are taken from the byte buffer instead of from the Color32
++            // union, whose layout depends on the byte order of the system.
++            const uint8 * src = data + 4 * i;
++            const uint8 r = src[0], g = src[1], b = src[2], a = src[3];
+             Color32 & pixel = img->pixel(i);
+-            swap(pixel.r, pixel.b);
++            pixel.r = r;
++            pixel.g = g;
++            pixel.b = b;
++            pixel.a = a;
+         }//);
+ 
+         return img;
+diff -ruN a/src/nvtt/BlockCompressor.cpp b/src/nvtt/BlockCompressor.cpp
+--- a/src/nvtt/BlockCompressor.cpp
++++ b/src/nvtt/BlockCompressor.cpp	2026-12-11 03:08:24.212224747 +0100
+@@ -219,6 +219,9 @@
+ void CompressorDXT1::compressBlock(Vector4 colors[16], float weights[16], const CompressionOptions::Private & compressionOptions, void * output)
+ {
+     icbc::compress_dxt1(qualityLevel(compressionOptions), (float*)colors, weights, compressionOptions.colorWeight.component, /*three_color_mode*/true, /*three_color_black*/true, output);
++    // The compressed block is written in the native byte order, but the DDS
++    // file format uses little-endian byte order.
++    ((BlockDXT1 *)output)->swapBytes();
+ }
+ 
+ 
+@@ -235,6 +238,7 @@
+ void CompressorBC3_RGBM::compressBlock(Vector4 colors[16], float weights[16], const CompressionOptions::Private & compressionOptions, void * output)
+ {
+     compress_dxt5_rgbm(colors, weights, compressionOptions.rgbmThreshold, (BlockDXT5 *)output);
++    ((BlockDXT5 *)output)->swapBytes();
+ }
+ 
+ 
+diff -ruN a/src/nvtt/CompressorDX10.cpp b/src/nvtt/CompressorDX10.cpp
+--- a/src/nvtt/CompressorDX10.cpp
++++ b/src/nvtt/CompressorDX10.cpp	2026-12-11 03:08:21.851619113 +0100
+@@ -46,6 +46,7 @@
+     AlphaBlock4x4 tmp;
+     tmp.init(src, 0);  // Copy red to alpha
+ 	QuickCompress::compressDXT5A(tmp, &block->alpha);
++	block->alpha.swapBytes();
+ }
+ 
+ void FastCompressorBC5::compressBlock(ColorBlock & src, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
+@@ -56,9 +57,11 @@
+ 
+     tmp.init(src, 0);  // Copy red to alpha
+ 	QuickCompress::compressDXT5A(tmp, &block->x);
++	block->x.swapBytes();
+ 	
+     tmp.init(src, 1);  // Copy green to alpha
+ 	QuickCompress::compressDXT5A(tmp, &block->y);
++	block->y.swapBytes();
+ }
+ 
+ 
+@@ -69,6 +72,7 @@
+     AlphaBlock4x4 tmp;
+     tmp.init(src, 0);  // Copy red to alpha
+ 	OptimalCompress::compressDXT5A(tmp, &block->alpha);
++	block->alpha.swapBytes();
+ }
+ 
+ void ProductionCompressorBC5::compressBlock(ColorBlock & src, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
+@@ -79,9 +83,11 @@
+ 
+     tmp.init(src, 0);  // Copy red to alpha
+ 	OptimalCompress::compressDXT5A(tmp, &block->x);
++	block->x.swapBytes();
+ 	
+     tmp.init(src, 1);  // Copy green to alpha
+ 	OptimalCompress::compressDXT5A(tmp, &block->y);
++	block->y.swapBytes();
+ }
+ 
+ 
+diff -ruN a/src/nvtt/CompressorDX9.cpp b/src/nvtt/CompressorDX9.cpp
+--- a/src/nvtt/CompressorDX9.cpp
++++ b/src/nvtt/CompressorDX9.cpp	2026-12-11 03:08:24.212121948 +0100
+@@ -56,18 +56,21 @@
+ {
+     BlockDXT1 * block = new(output) BlockDXT1;
+     QuickCompress::compressDXT1a(rgba, block);
++    block->swapBytes();
+ }
+ 
+ void FastCompressorDXT3::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
+ {
+     BlockDXT3 * block = new(output) BlockDXT3;
+     QuickCompress::compressDXT3(rgba, block);
++    block->swapBytes();
+ }
+ 
+ void FastCompressorDXT5::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
+ {
+     BlockDXT5 * block = new(output) BlockDXT5;
+     QuickCompress::compressDXT5(rgba, block);
++    block->swapBytes();
+ }
+ 
+ void FastCompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
+@@ -76,6 +79,7 @@
+ 
+     BlockDXT5 * block = new(output) BlockDXT5;
+     QuickCompress::compressDXT5(rgba, block);
++    block->swapBytes();
+ }
+ 
+ 
+@@ -94,6 +98,7 @@
+     {
+         BlockDXT1 * block = new(output) BlockDXT1;
+         OptimalCompress::compressDXT1a(rgba.color(0), alphaMask, block);
++        block->swapBytes();
+     }
+     else
+     {
+@@ -103,9 +108,12 @@
+         int flags = nvsquish::kDxt1;
+         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
+ 
+-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
++        uint8 bgra[16 * 4];
++        rgba.copyToBGRA(bgra);
++        nvsquish::ColourSet colours(bgra, flags);
+         fit.SetColourSet(&colours, nvsquish::kDxt1);
+ 
++        // Squish writes the block in the layout used by the DDS file format.
+         fit.Compress(output);
+     }
+ }
+@@ -114,6 +122,7 @@
+ {
+     BlockDXT1 * block = new(output) BlockDXT1;
+     OptimalCompress::compressDXT1_Luma(rgba, block);
++    block->swapBytes();
+ }
+ 
+ void CompressorDXT3::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
+@@ -122,11 +131,13 @@
+ 
+     // Compress explicit alpha.
+     OptimalCompress::compressDXT3A(rgba, &block->alpha);
++    block->alpha.swapBytes();
+ 
+     // Compress color.
+     if (rgba.isSingleColor())
+     {
+         OptimalCompress::compressDXT1(rgba.color(0), &block->color);
++        block->color.swapBytes();
+     }
+     else
+     {
+@@ -136,8 +147,12 @@
+         int flags = 0;
+         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
+ 
+-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
++        uint8 bgra[16 * 4];
++        rgba.copyToBGRA(bgra);
++        nvsquish::ColourSet colours(bgra, flags);
+         fit.SetColourSet(&colours, 0);
++
++        // Squish writes the block in the layout used by the DDS file format.
+         fit.Compress(&block->color);
+     }
+ }
+@@ -155,11 +170,13 @@
+     {
+         QuickCompress::compressDXT5A(rgba, &block->alpha);
+     }
++    block->alpha.swapBytes();
+ 
+     // Compress color.
+     if (rgba.isSingleColor())
+     {
+         OptimalCompress::compressDXT1(rgba.color(0), &block->color);
++        block->color.swapBytes();
+     }
+     else
+     {
+@@ -169,8 +186,12 @@
+         int flags = 0;
+         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
+ 
+-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
++        uint8 bgra[16 * 4];
++        rgba.copyToBGRA(bgra);
++        nvsquish::ColourSet colours(bgra, flags);
+         fit.SetColourSet(&colours, 0);
++
++        // Squish writes the block in the layout used by the DDS file format.
+         fit.Compress(&block->color);
+     }
+ }
+@@ -184,12 +205,14 @@
+     if (compressionOptions.quality == Quality_Highest)
+     {
+         OptimalCompress::compressDXT1G(rgba, &block->color);
++        block->color.swapBytes();
+     }
+     else
+     {
+         if (rgba.isSingleColor(Color32(0, 0xFF, 0, 0))) // Mask all but green channel.
+         {
+                 OptimalCompress::compressDXT1G(rgba.color(0).g, &block->color);
++                block->color.swapBytes();
+         }
+         else
+         {
+@@ -202,8 +225,12 @@
+             int flags = 0;
+             if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
+ 
+-            nvsquish::ColourSet colours((uint8 *)tile.colors(), flags);
++            uint8 bgra[16 * 4];
++            tile.copyToBGRA(bgra);
++            nvsquish::ColourSet colours(bgra, flags);
+             fit.SetColourSet(&colours, 0);
++
++            // Squish writes the block in the layout used by the DDS file format.
+             fit.Compress(&block->color);
+         }
+     }
+@@ -219,6 +246,7 @@
+     {
+         QuickCompress::compressDXT5A(rgba, &block->alpha);
+     }
++    block->alpha.swapBytes();
+ }
+ 
+ 
+diff -ruN a/src/nvtt/icbc.h b/src/nvtt/icbc.h
+--- a/src/nvtt/icbc.h
++++ b/src/nvtt/icbc.h	2026-12-11 03:08:24.212644074 +0100
+@@ -92,7 +92,9 @@
+     #endif
+ 
+     #if ICBC_PPC
+-        #define ICBC_SIMD ICBC_VMX
++        // The VMX implementation is incomplete and does not compile, so
++        // the portable implementation is used.
++        #define ICBC_SIMD ICBC_SCALAR
+     #endif
+ #endif
+ 
+@@ -207,12 +209,31 @@
+ typedef uint32_t uint;
+ 
+ 
++// Detect the byte order of the target machine.
++//
++// The color types below store their components in bit fields. The layout of
++// bit fields depends on the byte order of the target machine, so the fields
++// have to be declared in the right order for the numeric value of the union
++// to be the same on little and big endian machines.
++#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++#   define ICBC_LITTLE_ENDIAN 1
++#else
++#   define ICBC_LITTLE_ENDIAN 0
++#endif
++
++
+ struct Color16 {
+     union {
+         struct {
++#if ICBC_LITTLE_ENDIAN
+             uint16 b : 5;
+             uint16 g : 6;
+             uint16 r : 5;
++#else
++            uint16 r : 5;
++            uint16 g : 6;
++            uint16 b : 5;
++#endif
+         };
+         uint16 u;
+     };
+@@ -221,7 +242,11 @@
+ struct Color32 {
+     union {
+         struct {
++#if ICBC_LITTLE_ENDIAN
+             uint8 b, g, r, a;
++#else
++            uint8 a, r, g, b;
++#endif
+         };
+         uint32 u;
+     };
+@@ -231,8 +256,25 @@
+     Color16 col0;
+     Color16 col1;
+     uint32 indices;
++
++    /// Convert the block between the native representation and the
++    /// little-endian representation used by the DDS file format.
++    /// The conversion is its own inverse.
++    void swapBytes();
+ };
+ 
++inline void BlockDXT1::swapBytes()
++{
++#if ICBC_LITTLE_ENDIAN
++    // No-op, the native representation is already little-endian.
++#else
++    col0.u = uint16((col0.u >> 8) | (col0.u << 8));
++    col1.u = uint16((col1.u >> 8) | (col1.u << 8));
++    indices = ((indices >> 24) & 0x000000FFu) | ((indices >> 8) & 0x0000FF00u) |
++              ((indices << 8) & 0x00FF0000u) | ((indices << 24) & 0xFF000000u);
++#endif
++}
++
+ 
+ struct Vector3 {
+     float x;
+diff -ruN a/src/nvtt/squish/clusterfit.cpp b/src/nvtt/squish/clusterfit.cpp
+--- a/src/nvtt/squish/clusterfit.cpp
++++ b/src/nvtt/squish/clusterfit.cpp	2026-12-11 03:08:21.850568871 +0100
+@@ -58,12 +58,14 @@
+ 	Vec3 principle = ComputePrincipleComponent( covariance );
+ 
+ 	// build the list of values
++	// note: the whole permutation is initialised here, and not just its
++	// first "count" entries, because the index permutation done when the
++	// block is written out runs over all 16 entries - see the comment there.
+ 	float dps[16];
++	for( int i = 0; i < 16; ++i )
++		m_order[i] = i;
+ 	for( int i = 0; i < count; ++i )
+-	{
+ 		dps[i] = Dot( values[i], principle );
+-		m_order[i] = i;
+-	}
+ 	
+ 	// stable sort
+ 	for( int i = 0; i < count; ++i )
+@@ -196,8 +198,13 @@
+ #endif
+ 	{
+ 		// remap the indices
++		// note: this loop deliberately runs over all 16 entries instead of
++		// just the "count" valid ones. Some compilers compute an incorrect
++		// upper bound for the number of distinct colours in a block and drop
++		// the last iteration of the loop when its trip count is not a
++		// compile-time constant, which corrupts the index of one pixel.
+ 		u8 unordered[16];
+-		for( int i = 0; i < count; ++i )
++		for( int i = 0; i < 16; ++i )
+ 			unordered[m_order[i]] = bestindices[i];
+ 		m_colours->RemapIndices( unordered, bestindices );
+ 		
+@@ -314,8 +321,13 @@
+ #endif
+ 	{
+ 		// remap the indices
++		// note: this loop deliberately runs over all 16 entries instead of
++		// just the "count" valid ones. Some compilers compute an incorrect
++		// upper bound for the number of distinct colours in a block and drop
++		// the last iteration of the loop when its trip count is not a
++		// compile-time constant, which corrupts the index of one pixel.
+ 		u8 unordered[16];
+-		for( int i = 0; i < count; ++i )
++		for( int i = 0; i < 16; ++i )
+ 			unordered[m_order[i]] = bestindices[i];
+ 		m_colours->RemapIndices( unordered, bestindices );
+ 		
+diff -ruN a/src/nvtt/squish/fastclusterfit.cpp b/src/nvtt/squish/fastclusterfit.cpp
+--- a/src/nvtt/squish/fastclusterfit.cpp
++++ b/src/nvtt/squish/fastclusterfit.cpp	2026-12-11 03:08:21.850636552 +0100
+@@ -61,12 +61,14 @@
+ 	Vec3 principle = ComputePrincipleComponent( covariance );
+ 
+ 	// build the list of values
++	// note: the whole permutation is initialised here, and not just its
++	// first "count" entries, because the index permutation done when the
++	// block is written out runs over all 16 entries - see the comment there.
+ 	float dps[16];
++	for( int i = 0; i < 16; ++i )
++		m_order[i] = i;
+ 	for( int i = 0; i < count; ++i )
+-	{
+ 		dps[i] = Dot( values[i], principle );
+-		m_order[i] = i;
+-	}
+ 	
+ 	// stable sort
+ 	for( int i = 0; i < count; ++i )
+diff -ruN a/src/nvtt/squish/weightedclusterfit.cpp b/src/nvtt/squish/weightedclusterfit.cpp
+--- a/src/nvtt/squish/weightedclusterfit.cpp
++++ b/src/nvtt/squish/weightedclusterfit.cpp	2026-12-11 03:08:21.850697864 +0100
+@@ -60,12 +60,14 @@
+ 	Vec3 principle = ComputePrincipleComponent( covariance );
+ 
+ 	// build the list of values
++	// note: the whole permutation is initialised here, and not just its
++	// first "count" entries, because the index permutation done when the
++	// block is written out runs over all 16 entries - see the comment there.
+ 	float dps[16];
++	for( int i = 0; i < 16; ++i )
++		m_order[i] = i;
+ 	for( int i = 0; i < count; ++i )
+-	{
+ 		dps[i] = Dot( values[i], principle );
+-		m_order[i] = i;
+-	}
+ 	
+ 	// stable sort
+ 	for( int i = 0; i < count; ++i )
+@@ -221,14 +223,19 @@
+ 			for(; i < b0+b1; i++) {
+ 				bestindices[i] = 2;
+ 			}
+-			for(; i < count; i++) {
++			for(; i < 16; i++) {
+ 				bestindices[i] = 1;
+ 			}
+ 		}
+ 		
+ 		// remap the indices
++		// note: this loop deliberately runs over all 16 entries instead of
++		// just the "count" valid ones. Some compilers compute an incorrect
++		// upper bound for the number of distinct colours in a block and drop
++		// the last iteration of the loop when its trip count is not a
++		// compile-time constant, which corrupts the index of one pixel.
+ 		u8 ordered[16];
+-		for( int i = 0; i < count; ++i )
++		for( int i = 0; i < 16; ++i )
+ 			ordered[m_order[i]] = bestindices[i];
+ 		
+ 		m_colours->RemapIndices( ordered, bestindices );
+@@ -347,14 +354,19 @@
+ 			for(; i < b0+b1+b2; i++) {
+ 				bestindices[i] = 3;
+ 			}
+-			for(; i < count; i++) {
++			for(; i < 16; i++) {
+ 				bestindices[i] = 1;
+ 			}
+ 		}
+ 		
+ 		// remap the indices
++		// note: this loop deliberately runs over all 16 entries instead of
++		// just the "count" valid ones. Some compilers compute an incorrect
++		// upper bound for the number of distinct colours in a block and drop
++		// the last iteration of the loop when its trip count is not a
++		// compile-time constant, which corrupts the index of one pixel.
+ 		u8 ordered[16];
+-		for( int i = 0; i < count; ++i )
++		for( int i = 0; i < 16; ++i )
+ 			ordered[m_order[i]] = bestindices[i];
+ 		
+         m_colours->RemapIndices( ordered, bestindices );
+@@ -453,14 +465,19 @@
+ 			for(; i < b0+b1; i++) {
+ 				bestindices[i] = 2;
+ 			}
+-			for(; i < count; i++) {
++			for(; i < 16; i++) {
+ 				bestindices[i] = 1;
+ 			}
+ 		}
+ 		
+ 		// remap the indices
++		// note: this loop deliberately runs over all 16 entries instead of
++		// just the "count" valid ones. Some compilers compute an incorrect
++		// upper bound for the number of distinct colours in a block and drop
++		// the last iteration of the loop when its trip count is not a
++		// compile-time constant, which corrupts the index of one pixel.
+ 		u8 ordered[16];
+-		for( int i = 0; i < count; ++i )
++		for( int i = 0; i < 16; ++i )
+ 			ordered[m_order[i]] = bestindices[i];
+ 		
+         m_colours->RemapIndices( ordered, bestindices );
+@@ -568,14 +585,19 @@
+ 			for(; i < b0+b1+b2; i++) {
+ 				bestindices[i] = 3;
+ 			}
+-			for(; i < count; i++) {
++			for(; i < 16; i++) {
+ 				bestindices[i] = 1;
+ 			}
+ 		}
+ 		
+ 		// remap the indices
++		// note: this loop deliberately runs over all 16 entries instead of
++		// just the "count" valid ones. Some compilers compute an incorrect
++		// upper bound for the number of distinct colours in a block and drop
++		// the last iteration of the loop when its trip count is not a
++		// compile-time constant, which corrupts the index of one pixel.
+ 		u8 ordered[16];
+-		for( int i = 0; i < count; ++i )
++		for( int i = 0; i < 16; ++i )
+ 			ordered[m_order[i]] = bestindices[i];
+ 
+         m_colours->RemapIndices( ordered, bestindices );
+diff -ruN a/src/nvtt/Surface.cpp b/src/nvtt/Surface.cpp
+--- a/src/nvtt/Surface.cpp
++++ b/src/nvtt/Surface.cpp	2026-12-11 03:08:24.213023418 +0100
+@@ -640,7 +640,21 @@
+ 
+             // @@ Add support for all pixel formats.
+ 
+-            this->setImage(nvtt::InputFormat_BGRA_8UB, w, h, d, img.pixels());
++            // The image stores the pixels in the byte order of the
++            // system, so they are converted to the BGRA order
++            // expected by setImage().
++            const int count = w * h * d;
++            uint8 * bgra = new uint8[count * 4];
++            for (int i = 0; i < count; i++)
++            {
++                const Color32 & c = img.pixel(i);
++                bgra[4 * i + 0] = c.b;
++                bgra[4 * i + 1] = c.g;
++                bgra[4 * i + 2] = c.r;
++                bgra[4 * i + 3] = c.a;
++            }
++            this->setImage(nvtt::InputFormat_BGRA_8UB, w, h, d, bgra);
++            delete [] bgra;
+         }
+ 
+         return true;
+@@ -744,15 +758,18 @@
+ 
+     if (format == InputFormat_BGRA_8UB)
+     {
+-        const Color32 * src = (const Color32 *)data;
++        // The pixels are stored in BGRA order, independently of the byte
++        // order of the system, so the components are read one by one
++        // instead of casting the data to an array of Color32.
++        const uint8 * src = (const uint8 *)data;
+ 
+         TRY {
+             for (int i = 0; i < count; i++)
+             {
+-                rdst[i] = float(src[i].r) / 255.0f;
+-                gdst[i] = float(src[i].g) / 255.0f;
+-                bdst[i] = float(src[i].b) / 255.0f;
+-                adst[i] = float(src[i].a) / 255.0f;
++                rdst[i] = float(src[4 * i + 2]) / 255.0f;
++                gdst[i] = float(src[4 * i + 1]) / 255.0f;
++                bdst[i] = float(src[4 * i + 0]) / 255.0f;
++                adst[i] = float(src[4 * i + 3]) / 255.0f;
+             }
+         }
+         CATCH {
