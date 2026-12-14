@@ -8,8 +8,8 @@
 
 [T] 0 A.D. is a free and open-source real-time strategy video game under
 [T] development by Wildfire Games. It is a historical war and economy game
-[T] focusing on the years between 500 BC and 1 BC, with the years between 1 AD
-[T] and 500 AD planned to be developed in the future.
+[T] focusing on the years between 500 BC and 1 BC, with the years between
+[T] 1 AD and 500 AD planned to be developed in the future.
 
 [U] https://play0ad.com/
 
@@ -28,25 +28,72 @@
 makeinstopt=
 
 preconf_0ad() {
+	# The system NVTT (nvidia-texture-tools) is not byte order independent:
+	# on big-endian machines it detects the wrong endianness, and it writes
+	# the DDS files in the wrong byte order.  The bundled NVTT is patched
+	# for that (see hotfix-be-support.patch), so it is used
+	# instead of the system library on big-endian targets.
+	if [ "$arch_bigendian" = "yes" ]; then
+		nvtt_opt=
+	else
+		nvtt_opt=--with-system-nvtt
+	fi
+
+	# The bundled NVTT is built with cmake.  T2 hands the cross compiler
+	# settings only to the package's own cmake build, so the nested build
+	# needs them explicitly.  (The other bundled libraries, fcollada and
+	# SpiderMonkey, are built with make and configure and use $CC/$CXX
+	# directly.)
+	if [ "$SDECFG_CROSSBUILD" = 1 ]; then
+		export CMAKE_FLAGS="-DCMAKE_SYSTEM_NAME=Linux \
+			-DCMAKE_SYSTEM_PROCESSOR=$arch_machine \
+			-DCMAKE_C_COMPILER=$arch_target-gcc \
+			-DCMAKE_CXX_COMPILER=$arch_target-g++ \
+			-DCMAKE_SYSROOT=$root \
+			-DCMAKE_FIND_ROOT_PATH=$root \
+			-DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+			-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+			-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+			-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+			-DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+			-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
+	fi
+
 	cd libraries
-	./build-source-libs.sh --with-system-cxxtest --with-system-nvtt -j$SDECFG_PARALLEL
+	./build-source-libs.sh --with-system-cxxtest $nvtt_opt -j$SDECFG_PARALLEL
 
 	cd ../build/workspaces
 	./update-workspaces.sh --bindir=$bindir --libdir=$libdir/0ad --datadir=$datadir/0ad \
-		-j$SDECFG_PARALLEL --with-system-nvtt --without-pch --without-tests $lobbyopt
+		-j$SDECFG_PARALLEL $nvtt_opt --without-pch --without-tests --without-lobby \
+		--without-atlas --without-miniupnpc
 	cd gcc
 }
 hook_add preconf 5 preconf_0ad
 
-pkginstalled gloox || lobbyopt=--without-lobby
-
 install_0ad() {
-	cd $builddir/0ad-*/binaries/
-	install system/pyrogenesis $root$bindir/0ad
-	install system/ActorEditor $root$bindir/0ad-ActorEditor
-	install system/*.so* $root$libdir/
+	local srcdir
+	srcdir=$(echo $builddir/0ad-*)
 
+	cd $srcdir/binaries/
+
+	# The game executable is called "pyrogenesis"; "0ad" is the launcher.
+	# Upstream installs them the same way, see
+	# source/tools/dist/build-appimage.sh in the 0 A.D. source tree.
+	install system/pyrogenesis $root$bindir/pyrogenesis
+	install -Dm0755 $confdir/0ad.sh $root$bindir/0ad
+
+	# The shared libraries go into the directory that the binary's rpath
+	# points to (--libdir above).
+	mkdir -p $root$libdir/0ad
+	cp -a system/*.so* $root$libdir/0ad/
+
+	# The game data.
 	mkdir -p $root$datadir/0ad
 	cp -rfv data/* $root$datadir/0ad/
+
+	# Start menu entry and icon.
+	install -Dm0644 $confdir/0ad.desktop $root$datadir/applications/0ad.desktop
+	install -Dm0644 $srcdir/build/resources/0ad.png $root$datadir/pixmaps/0ad.png
+	install -Dm0644 $srcdir/build/resources/0ad.png $root$datadir/icons/hicolor/128x128/apps/0ad.png
 }
 hook_add postmake 5 install_0ad

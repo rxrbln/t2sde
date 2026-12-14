@@ -1,0 +1,3389 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/0ad/hotfix-be-support.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+--- a/libraries/source/nvtt/build.sh
++++ b/libraries/source/nvtt/build.sh
+@@ -67,6 +67,10 @@ patch -d nvtt-${PV} -p1 <patches/0003-Use-execute_process-insted-of-exec_program
+ patch -d nvtt-${PV} -p1 <patches/0004-Properly-detect-ppc64le-systems.patch
+ patch -d nvtt-${PV} -p1 <patches/0005-Fix-compiler-flags-on-ppc64le-systems.patch
+ patch -d nvtt-${PV} -p1 <patches/0006-Fix-altivec-include-on-ppc64le-systems.patch
++patch -d nvtt-${PV} -p1 <patches/0007-Fix-the-endianness-detection.patch
++patch -d nvtt-${PV} -p1 <patches/0008-Write-DDS-files-in-little-endian-byte-order.patch
++patch -d nvtt-${PV} -p1 <patches/0009-Read-and-write-color-data-independently-of-the-byte-order.patch
++patch -d nvtt-${PV} -p1 <patches/0010-Fix-the-index-permutation-in-the-cluster-fit.patch
+ 
+ # build
+ (
+new file mode 100644
+--- /dev/null
++++ b/libraries/source/nvtt/patches/0007-Fix-the-endianness-detection.patch
+@@ -0,0 +1,21 @@
++--- a/src/extern/poshlib/posh.h
+++++ b/src/extern/poshlib/posh.h
++@@ -691,9 +691,17 @@ MCST LCC (eLbrus Compiler Collection):
++ ** As a sanity check, we also do this with operating systems we know are
++ ** little endian, such as Windows.  Some processors are bi-endian, such as 
++ ** the MIPS series, so we have to be careful about those.
+++**
+++** Compilers that provide the predefined byte order macros take precedence,
+++** because they are the only reliable source of information.  Note that
+++** __ORDER_LITTLE_ENDIAN__ is defined on big endian systems as well, so it
+++** must not be tested on its own.
++ ** ----------------------------------------------------------------------------
++ */
++-#if defined POSH_CPU_X86 || defined POSH_CPU_AXP || defined POSH_CPU_STRONGARM || defined POSH_CPU_AARCH64 || defined POSH_CPU_E2K || defined POSH_OS_WIN32 || defined POSH_OS_WINCE || defined __MIPSEL__ || defined __ORDER_LITTLE_ENDIAN__
+++#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+++#  define POSH_ENDIAN_STRING "little"
+++#  define POSH_LITTLE_ENDIAN 1
+++#elif defined POSH_CPU_X86 || defined POSH_CPU_AXP || defined POSH_CPU_STRONGARM || defined POSH_CPU_AARCH64 || defined POSH_CPU_E2K || defined POSH_OS_WIN32 || defined POSH_OS_WINCE || defined __MIPSEL__
++ #  define POSH_ENDIAN_STRING "little"
++ #  define POSH_LITTLE_ENDIAN 1
++ #else
+new file mode 100644
+--- /dev/null
++++ b/libraries/source/nvtt/patches/0008-Write-DDS-files-in-little-endian-byte-order.patch
+@@ -0,0 +1,495 @@
++--- a/src/src/nvimage/BlockDXT.cpp
+++++ b/src/src/nvimage/BlockDXT.cpp
++@@ -213,7 +213,7 @@ void BlockDXT1::decodeBlock(ColorBlock * block, bool d3d9/*= false*/) const
++     // Write color block.
++     for( uint j = 0; j < 4; j++ ) {
++         for( uint i = 0; i < 4; i++ ) {
++-            uint idx = (row[j] >> (2 * i)) & 3;
+++            uint idx = (indices >> (2 * (4 * j + i))) & 3;
++             block->color(i, j) = color_array[idx];
++         }
++     }	
++@@ -230,7 +230,7 @@ void BlockDXT1::decodeBlockNV5x(ColorBlock * block) const
++     // Write color block.
++     for( uint j = 0; j < 4; j++ ) {
++         for( uint i = 0; i < 4; i++ ) {
++-            uint idx = (row[j] >> (2 * i)) & 3;
+++            uint idx = (indices >> (2 * (4 * j + i))) & 3;
++             block->color(i, j) = color_array[idx];
++         }
++     }
++@@ -244,6 +244,16 @@ void BlockDXT1::setIndices(int * idx)
++     }
++ }
++ 
+++/// Swap the byte order of the block, converting between the native
+++/// representation and the little-endian representation used by the DDS file
+++/// format. The conversion is its own inverse.
+++void BlockDXT1::swapBytes()
+++{
+++    col0.u = POSH_LittleU16(col0.u);
+++    col1.u = POSH_LittleU16(col1.u);
+++    indices = POSH_LittleU32(indices);
+++}
+++
++ 
++ /// Flip DXT1 block vertically.
++ inline void BlockDXT1::flip4()
++@@ -317,6 +327,22 @@ void AlphaBlockDXT3::flip2()
++     swap(row[0], row[1]);
++ }
++ 
+++/// Swap the byte order of the block, converting between the native
+++/// representation and the little-endian representation used by the DDS file
+++/// format. The conversion is its own inverse.
+++void AlphaBlockDXT3::swapBytes()
+++{
+++#if !NV_LITTLE_ENDIAN
+++    // The DXT format stores two 4-bit alpha values per byte, the first one
+++    // in the low nibble, while big-endian systems store them the other way
+++    // round.
+++    uint8 * bytes = (uint8 *)this;
+++    for (int i = 0; i < 8; i++) {
+++        bytes[i] = (uint8)((bytes[i] >> 4) | (bytes[i] << 4));
+++    }
+++#endif
+++}
+++
++ /// Flip DXT3 block vertically.
++ void BlockDXT3::flip4()
++ {
++@@ -331,6 +357,15 @@ void BlockDXT3::flip2()
++     color.flip2();
++ }
++ 
+++/// Swap the byte order of the block, converting between the native
+++/// representation and the little-endian representation used by the DDS file
+++/// format. The conversion is its own inverse.
+++void BlockDXT3::swapBytes()
+++{
+++    alpha.swapBytes();
+++    color.swapBytes();
+++}
+++
++ 
++ /*----------------------------------------------------------------------------
++ BlockDXT5
++@@ -475,6 +510,14 @@ void AlphaBlockDXT5::flip2()
++     *b = tmp;
++ }
++ 
+++/// Swap the byte order of the block, converting between the native
+++/// representation and the little-endian representation used by the DDS file
+++/// format. The conversion is its own inverse.
+++void AlphaBlockDXT5::swapBytes()
+++{
+++    u = POSH_LittleU64(u);
+++}
+++
++ void BlockDXT5::decodeBlock(ColorBlock * block, bool d3d9/*= false*/) const
++ {
++     nvDebugCheck(block != NULL);
++@@ -511,6 +554,15 @@ void BlockDXT5::flip2()
++     color.flip2();
++ }
++ 
+++/// Swap the byte order of the block, converting between the native
+++/// representation and the little-endian representation used by the DDS file
+++/// format. The conversion is its own inverse.
+++void BlockDXT5::swapBytes()
+++{
+++    alpha.swapBytes();
+++    color.swapBytes();
+++}
+++
++ 
++ /// Decode ATI1 block.
++ void BlockATI1::decodeBlock(ColorBlock * block, bool d3d9/*= false*/) const
++@@ -540,6 +592,14 @@ void BlockATI1::flip2()
++     alpha.flip2();
++ }
++ 
+++/// Swap the byte order of the block, converting between the native
+++/// representation and the little-endian representation used by the DDS file
+++/// format. The conversion is its own inverse.
+++void BlockATI1::swapBytes()
+++{
+++    alpha.swapBytes();
+++}
+++
++ 
++ /// Decode ATI2 block.
++ void BlockATI2::decodeBlock(ColorBlock * block, bool d3d9/*= false*/) const
++@@ -580,6 +640,15 @@ void BlockATI2::flip2()
++     y.flip2();
++ }
++ 
+++/// Swap the byte order of the block, converting between the native
+++/// representation and the little-endian representation used by the DDS file
+++/// format. The conversion is its own inverse.
+++void BlockATI2::swapBytes()
+++{
+++    x.swapBytes();
+++    y.swapBytes();
+++}
+++
++ 
++ void BlockCTX1::evaluatePalette(Color32 color_array[4]) const
++ {
++@@ -692,13 +761,18 @@ inline void BlockCTX1::flip2()
++ Stream & nv::operator<<(Stream & stream, BlockDXT1 & block)
++ {
++     stream << block.col0.u << block.col1.u;
++-    stream.serialize(&block.indices, sizeof(block.indices));
+++    stream << block.indices;
++     return stream;
++ }
++ 
++ Stream & nv::operator<<(Stream & stream, AlphaBlockDXT3 & block)
++ {
+++    // The block is stored in the layout used by the DXT file format, which
+++    // differs from the in-memory layout on big-endian systems. The
+++    // conversion is its own inverse, so it is applied in both directions.
+++    block.swapBytes();
++     stream.serialize(&block, sizeof(block));
+++    block.swapBytes();
++     return stream;
++ }
++ 
++@@ -709,7 +783,12 @@ Stream & nv::operator<<(Stream & stream, BlockDXT3 & block)
++ 
++ Stream & nv::operator<<(Stream & stream, AlphaBlockDXT5 & block)
++ {
+++    // The block is stored in the layout used by the DXT file format, which
+++    // differs from the in-memory layout on big-endian systems. The
+++    // conversion is its own inverse, so it is applied in both directions.
+++    block.swapBytes();
++     stream.serialize(&block, sizeof(block));
+++    block.swapBytes();
++     return stream;
++ }
++ 
++--- a/src/src/nvimage/BlockDXT.h
+++++ b/src/src/nvimage/BlockDXT.h
++@@ -63,6 +63,11 @@ namespace nv
++ 
++         void flip4();
++         void flip2();
+++
+++        /// Convert the block between the native representation and the
+++        /// little-endian representation used by the DDS file format.
+++        /// This is a no-op on little-endian systems.
+++        void swapBytes();
++     };
++ 
++     /// Return true if the block uses four color mode, false otherwise.
++@@ -101,6 +106,11 @@ namespace nv
++ 
++         void flip4();
++         void flip2();
+++
+++        /// Convert the block between the native representation and the
+++        /// little-endian representation used by the DDS file format.
+++        /// This is a no-op on little-endian systems.
+++        void swapBytes();
++     };
++ 
++ 
++@@ -115,6 +125,11 @@ namespace nv
++ 
++         void flip4();
++         void flip2();
+++
+++        /// Convert the block between the native representation and the
+++        /// little-endian representation used by the DDS file format.
+++        /// This is a no-op on little-endian systems.
+++        void swapBytes();
++     };
++ 
++ 
++@@ -123,6 +138,7 @@ namespace nv
++     {
++         union {
++             struct {
+++#if NV_LITTLE_ENDIAN
++                 uint64 alpha0 : 8;	// 8
++                 uint64 alpha1 : 8;	// 16
++                 uint64 bits0 : 3;	// 3 - 19
++@@ -141,6 +157,30 @@ namespace nv
++                 uint64 bitsD : 3;	// 42 - 58
++                 uint64 bitsE : 3;	// 45 - 61
++                 uint64 bitsF : 3;	// 48 - 64
+++#else
+++                // Big-endian compilers allocate bit-fields starting at the
+++                // most significant bit, so the fields are declared in reverse
+++                // order to keep every value in the same bits as on little-endian
+++                // systems.
+++                uint64 bitsF : 3;	// 48 - 64
+++                uint64 bitsE : 3;	// 45 - 61
+++                uint64 bitsD : 3;	// 42 - 58
+++                uint64 bitsC : 3;	// 39 - 55
+++                uint64 bitsB : 3;	// 36 - 52
+++                uint64 bitsA : 3; 	// 33 - 49
+++                uint64 bits9 : 3; 	// 30 - 46
+++                uint64 bits8 : 3;	// 27 - 43
+++                uint64 bits7 : 3;	// 24 - 40
+++                uint64 bits6 : 3;	// 21 - 37
+++                uint64 bits5 : 3;	// 18 - 34
+++                uint64 bits4 : 3;	// 15 - 31
+++                uint64 bits3 : 3;	// 12 - 28
+++                uint64 bits2 : 3; 	// 9 - 25
+++                uint64 bits1 : 3; 	// 6 - 22
+++                uint64 bits0 : 3;	// 3 - 19
+++                uint64 alpha1 : 8;	// 16
+++                uint64 alpha0 : 8;	// 8
+++#endif
++             };
++             uint64 u;
++         };
++@@ -158,6 +198,11 @@ namespace nv
++ 
++         void flip4();
++         void flip2();
+++
+++        /// Convert the block between the native representation and the
+++        /// little-endian representation used by the DDS file format.
+++        /// This is a no-op on little-endian systems.
+++        void swapBytes();
++     };
++ 
++ 
++@@ -172,6 +217,11 @@ namespace nv
++ 
++         void flip4();
++         void flip2();
+++
+++        /// Convert the block between the native representation and the
+++        /// little-endian representation used by the DDS file format.
+++        /// This is a no-op on little-endian systems.
+++        void swapBytes();
++     };
++ 
++     /// ATI1 block.
++@@ -183,6 +233,11 @@ namespace nv
++ 
++         void flip4();
++         void flip2();
+++
+++        /// Convert the block between the native representation and the
+++        /// little-endian representation used by the DDS file format.
+++        /// This is a no-op on little-endian systems.
+++        void swapBytes();
++     };
++ 
++     /// ATI2 block.
++@@ -195,6 +250,11 @@ namespace nv
++ 
++         void flip4();
++         void flip2();
+++
+++        /// Convert the block between the native representation and the
+++        /// little-endian representation used by the DDS file format.
+++        /// This is a no-op on little-endian systems.
+++        void swapBytes();
++     };
++ 
++     /// CTX1 block.
++--- a/src/src/nvtt/CompressorDX10.cpp
+++++ b/src/src/nvtt/CompressorDX10.cpp
++@@ -46,6 +46,7 @@ void FastCompressorBC4::compressBlock(ColorBlock & src, nvtt::AlphaMode alphaMod
++     AlphaBlock4x4 tmp;
++     tmp.init(src, 0);  // Copy red to alpha
++ 	QuickCompress::compressDXT5A(tmp, &block->alpha);
+++	block->alpha.swapBytes();
++ }
++ 
++ void FastCompressorBC5::compressBlock(ColorBlock & src, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++@@ -56,9 +57,11 @@ void FastCompressorBC5::compressBlock(ColorBlock & src, nvtt::AlphaMode alphaMod
++ 
++     tmp.init(src, 0);  // Copy red to alpha
++ 	QuickCompress::compressDXT5A(tmp, &block->x);
+++	block->x.swapBytes();
++ 	
++     tmp.init(src, 1);  // Copy green to alpha
++ 	QuickCompress::compressDXT5A(tmp, &block->y);
+++	block->y.swapBytes();
++ }
++ 
++ 
++@@ -69,6 +72,7 @@ void ProductionCompressorBC4::compressBlock(ColorBlock & src, nvtt::AlphaMode al
++     AlphaBlock4x4 tmp;
++     tmp.init(src, 0);  // Copy red to alpha
++ 	OptimalCompress::compressDXT5A(tmp, &block->alpha);
+++	block->alpha.swapBytes();
++ }
++ 
++ void ProductionCompressorBC5::compressBlock(ColorBlock & src, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++@@ -79,9 +83,11 @@ void ProductionCompressorBC5::compressBlock(ColorBlock & src, nvtt::AlphaMode al
++ 
++     tmp.init(src, 0);  // Copy red to alpha
++ 	OptimalCompress::compressDXT5A(tmp, &block->x);
+++	block->x.swapBytes();
++ 	
++     tmp.init(src, 1);  // Copy green to alpha
++ 	OptimalCompress::compressDXT5A(tmp, &block->y);
+++	block->y.swapBytes();
++ }
++ 
++ 
++--- a/src/src/nvtt/CompressorDX9.cpp
+++++ b/src/src/nvtt/CompressorDX9.cpp
++@@ -86,24 +86,28 @@ void FastCompressorDXT1::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaM
++ {
++     BlockDXT1 * block = new(output) BlockDXT1;
++     QuickCompress::compressDXT1(rgba, block);
+++    block->swapBytes();
++ }
++ 
++ void FastCompressorDXT1a::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++ {
++     BlockDXT1 * block = new(output) BlockDXT1;
++     QuickCompress::compressDXT1a(rgba, block);
+++    block->swapBytes();
++ }
++ 
++ void FastCompressorDXT3::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++ {
++     BlockDXT3 * block = new(output) BlockDXT3;
++     QuickCompress::compressDXT3(rgba, block);
+++    block->swapBytes();
++ }
++ 
++ void FastCompressorDXT5::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++ {
++     BlockDXT5 * block = new(output) BlockDXT5;
++     QuickCompress::compressDXT5(rgba, block);
+++    block->swapBytes();
++ }
++ 
++ void FastCompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++@@ -112,6 +116,7 @@ void FastCompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alpha
++ 
++     BlockDXT5 * block = new(output) BlockDXT5;
++     QuickCompress::compressDXT5(rgba, block);
+++    block->swapBytes();
++ }
++ 
++ 
++@@ -120,6 +125,7 @@ void FastCompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alpha
++ void CompressorDXT1::compressBlock(const Vector4 colors[16], const float weights[16], const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++ {
++     compress_dxt1(colors, weights, compressionOptions.colorWeight.xyz(), /*three_color_mode*/true, (BlockDXT1 *)output);
+++    ((BlockDXT1 *)output)->swapBytes();
++ }
++ 
++ #else
++@@ -156,6 +162,7 @@ void CompressorDXT1a::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode
++     {
++         BlockDXT1 * block = new(output) BlockDXT1;
++         OptimalCompress::compressDXT1a(rgba.color(0), alphaMask, block);
+++        block->swapBytes();
++     }
++     else
++     {
++@@ -168,6 +175,7 @@ void CompressorDXT1a::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode
++         nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
++         fit.SetColourSet(&colours, nvsquish::kDxt1);
++ 
+++        // Squish writes the block in the layout used by the DDS file format.
++         fit.Compress(output);
++     }
++ }
++@@ -176,6 +184,7 @@ void CompressorDXT1_Luma::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alpha
++ {
++     BlockDXT1 * block = new(output) BlockDXT1;
++     OptimalCompress::compressDXT1_Luma(rgba, block);
+++    block->swapBytes();
++ }
++ 
++ void CompressorDXT3::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode, const nvtt::CompressionOptions::Private & compressionOptions, void * output)
++@@ -184,11 +193,13 @@ void CompressorDXT3::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode,
++ 
++     // Compress explicit alpha.
++     OptimalCompress::compressDXT3A(rgba, &block->alpha);
+++    block->alpha.swapBytes();
++ 
++     // Compress color.
++     if (rgba.isSingleColor())
++     {
++         OptimalCompress::compressDXT1(rgba.color(0), &block->color);
+++        block->color.swapBytes();
++     }
++     else
++     {
++@@ -200,6 +211,8 @@ void CompressorDXT3::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode,
++ 
++         nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
++         fit.SetColourSet(&colours, 0);
+++
+++        // Squish writes the block in the layout used by the DDS file format.
++         fit.Compress(&block->color);
++     }
++ }
++@@ -217,11 +230,13 @@ void CompressorDXT5::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode,
++     {
++         QuickCompress::compressDXT5A(rgba, &block->alpha);
++     }
+++    block->alpha.swapBytes();
++ 
++     // Compress color.
++     if (rgba.isSingleColor())
++     {
++         OptimalCompress::compressDXT1(rgba.color(0), &block->color);
+++        block->color.swapBytes();
++     }
++     else
++     {
++@@ -233,6 +248,8 @@ void CompressorDXT5::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode,
++ 
++         nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
++         fit.SetColourSet(&colours, 0);
+++
+++        // Squish writes the block in the layout used by the DDS file format.
++         fit.Compress(&block->color);
++     }
++ }
++@@ -246,12 +263,14 @@ void CompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode
++     if (compressionOptions.quality == Quality_Highest)
++     {
++         OptimalCompress::compressDXT1G(rgba, &block->color);
+++        block->color.swapBytes();
++     }
++     else
++     {
++         if (rgba.isSingleColor(Color32(0, 0xFF, 0, 0))) // Mask all but green channel.
++         {
++                 OptimalCompress::compressDXT1G(rgba.color(0).g, &block->color);
+++                block->color.swapBytes();
++         }
++         else
++         {
++@@ -266,6 +285,8 @@ void CompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode
++ 
++             nvsquish::ColourSet colours((uint8 *)tile.colors(), flags);
++             fit.SetColourSet(&colours, 0);
+++
+++            // Squish writes the block in the layout used by the DDS file format.
++             fit.Compress(&block->color);
++         }
++     }
++@@ -281,6 +302,7 @@ void CompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode
++     {
++         QuickCompress::compressDXT5A(rgba, &block->alpha);
++     }
+++    block->alpha.swapBytes();
++ }
++ 
++ 
++@@ -288,6 +310,7 @@ void CompressorBC3_RGBM::compressBlock(const Vector4 colors[16], const float wei
++ {
++     float min_m = 0.25f; // @@ Get from compression options.
++     compress_dxt5_rgbm(colors, weights, min_m, (BlockDXT5 *)output);
+++    ((BlockDXT5 *)output)->swapBytes();
++ }
++ 
++ 
+new file mode 100644
+--- /dev/null
++++ b/libraries/source/nvtt/patches/0009-Read-and-write-color-data-independently-of-the-byte-order.patch
+@@ -0,0 +1,223 @@
++--- a/src/src/nvimage/ColorBlock.cpp
+++++ b/src/src/nvimage/ColorBlock.cpp
++@@ -132,6 +132,18 @@ static inline uint8 component(Color32 c, uint i)
++     return 0;
++ }
++ 
+++void ColorBlock::copyToBGRA(uint8 * dst) const
+++{
+++    for (int i = 0; i < 16; i++)
+++    {
+++        const Color32 & c = m_color[i];
+++        dst[4 * i + 0] = c.b;
+++        dst[4 * i + 1] = c.g;
+++        dst[4 * i + 2] = c.r;
+++        dst[4 * i + 3] = c.a;
+++    }
+++}
+++
++ void ColorBlock::swizzle(uint x, uint y, uint z, uint w)
++ {
++     for (int i = 0; i < 16; i++)
++@@ -695,12 +707,17 @@ void AlphaBlock4x4::init(const ColorBlock & src, uint channel)
++ {
++     nvCheck(channel >= 0 && channel < 4);
++ 
++-    // Colors are in BGRA format.
++-    if (channel == 0) channel = 2;
++-    else if (channel == 2) channel = 0;
++-
+++    // Colors are in BGRA format. The components are accessed by name, because
+++    // the order of the component array depends on the byte order of the
+++    // system.
++     for (int i = 0; i < 16; i++) {
++-        alpha[i] = src.color(i).component[channel];
+++        const Color32 & c = src.color(i);
+++        switch (channel) {
+++            case 0: alpha[i] = c.r; break;
+++            case 1: alpha[i] = c.g; break;
+++            case 2: alpha[i] = c.b; break;
+++            default: alpha[i] = c.a; break;
+++        }
++         weights[i] = 1.0f;
++     }
++ }
++--- a/src/src/nvimage/ColorBlock.h
+++++ b/src/src/nvimage/ColorBlock.h
++@@ -33,6 +33,11 @@ namespace nv
++         bool hasAlpha() const;
++ 
++ 
+++        /// Copy the colors of the block into a buffer of 16 BGRA pixels.
+++        /// This is the layout expected by the squish compressor, and it is
+++        /// independent of the byte order of the system.
+++        void copyToBGRA(uint8 * dst) const;
+++
++         // Accessors
++         const Color32 * colors() const;
++ 
++--- a/src/src/nvimage/ImageIO.cpp
+++++ b/src/src/nvimage/ImageIO.cpp
++@@ -324,7 +324,8 @@ static bool savePPM(Stream & s, const Image * img)
++     writer.writeString("255\n");
++     for (uint i = 0; i < w * h; i++) {
++         Color32 c = img->pixel(i);
++-        s << (uint8_t&)c.r << (uint8_t&)c.g << (uint8_t&)c.b;
+++        uint8 r = c.r, g = c.g, b = c.b;
+++        s << r << g << b;
++     }
++ 
++     return true;
++@@ -787,12 +788,19 @@ static Image * loadPNG(Stream & s)
++     png_read_end(png_ptr, info_ptr);
++     png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
++ 
++-    // RGBA to BGRA.
+++    // RGBA to BGRA. The pixels were read as raw RGBA bytes, so the
+++    // components are taken from the byte buffer instead of from the
+++    // Color32 union, whose layout depends on the byte order of the system.
++     uint num = width * height;
++     for(uint i = 0; i < num; i++)
++     {
++-        Color32 c = img->pixel(i);
++-        img->pixel(i) = Color32(c.b, c.g, c.r, c.a);
+++        const uint8 * src = pixels + 4 * i;
+++        Color32 c;
+++        c.r = src[0];
+++        c.g = src[1];
+++        c.b = src[2];
+++        c.a = src[3];
+++        img->pixel(i) = c;
++     }
++ 
++     // Compute alpha channel if needed.
++--- a/src/src/nvtt/CompressorDX9.cpp
+++++ b/src/src/nvtt/CompressorDX9.cpp
++@@ -141,7 +141,9 @@ void CompressorDXT1::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode,
++     }
++     else
++     {
++-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), 0);
+++        uint8 bgra[16 * 4];
+++        rgba.copyToBGRA(bgra);
+++        nvsquish::ColourSet colours(bgra, 0);
++         fit.SetColourSet(&colours, nvsquish::kDxt1);
++         fit.Compress(output);
++     }
++@@ -172,7 +174,9 @@ void CompressorDXT1a::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode
++         int flags = nvsquish::kDxt1;
++         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
++ 
++-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
+++        uint8 bgra[16 * 4];
+++        rgba.copyToBGRA(bgra);
+++        nvsquish::ColourSet colours(bgra, flags);
++         fit.SetColourSet(&colours, nvsquish::kDxt1);
++ 
++         // Squish writes the block in the layout used by the DDS file format.
++@@ -209,7 +213,9 @@ void CompressorDXT3::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode,
++         int flags = 0;
++         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
++ 
++-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
+++        uint8 bgra[16 * 4];
+++        rgba.copyToBGRA(bgra);
+++        nvsquish::ColourSet colours(bgra, flags);
++         fit.SetColourSet(&colours, 0);
++ 
++         // Squish writes the block in the layout used by the DDS file format.
++@@ -246,7 +252,9 @@ void CompressorDXT5::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode,
++         int flags = 0;
++         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
++ 
++-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
+++        uint8 bgra[16 * 4];
+++        rgba.copyToBGRA(bgra);
+++        nvsquish::ColourSet colours(bgra, flags);
++         fit.SetColourSet(&colours, 0);
++ 
++         // Squish writes the block in the layout used by the DDS file format.
++@@ -283,7 +291,9 @@ void CompressorDXT5n::compressBlock(ColorBlock & rgba, nvtt::AlphaMode alphaMode
++             int flags = 0;
++             if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
++ 
++-            nvsquish::ColourSet colours((uint8 *)tile.colors(), flags);
+++            uint8 bgra[16 * 4];
+++            tile.copyToBGRA(bgra);
+++            nvsquish::ColourSet colours(bgra, flags);
++             fit.SetColourSet(&colours, 0);
++ 
++             // Squish writes the block in the layout used by the DDS file format.
++--- a/src/src/nvtt/CompressorDXT5_RGBM.cpp
+++++ b/src/src/nvtt/CompressorDXT5_RGBM.cpp
++@@ -186,7 +186,9 @@ float nv::compress_dxt5_rgbm(const Vector4 input_colors[16], const float input_w
++         int flags = 0;
++         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
++ 
++-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
+++        uint8 bgra[16 * 4];
+++        rgba.copyToBGRA(bgra);
+++        nvsquish::ColourSet colours(bgra, flags);
++         fit.SetColourSet(&colours, 0);
++         fit.Compress(&block->color);
++     }
++@@ -420,7 +422,9 @@ float nv::compress_dxt5_rgbm(const Vector4 input_colors[16], const float input_w
++         int flags = 0;
++         if (alphaMode == nvtt::AlphaMode_Transparency) flags |= nvsquish::kWeightColourByAlpha;
++ 
++-        nvsquish::ColourSet colours((uint8 *)rgba.colors(), flags);
+++        uint8 bgra[16 * 4];
+++        rgba.copyToBGRA(bgra);
+++        nvsquish::ColourSet colours(bgra, flags);
++         fit.SetColourSet(&colours, 0);
++         fit.Compress(&block->color);
++     }*/
++--- a/src/src/nvtt/Surface.cpp
+++++ b/src/src/nvtt/Surface.cpp
++@@ -566,7 +566,21 @@ bool Surface::load(const char * fileName, bool * hasAlpha/*= NULL*/)
++ 
++                     // @@ Add support for all pixel formats.
++ 
++-                    this->setImage(nvtt::InputFormat_BGRA_8UB, w, h, d, img.pixels());
+++                    // The image stores the pixels in the byte order of the
+++                    // system, so they are converted to the BGRA order
+++                    // expected by setImage().
+++                    const int count = w * h * d;
+++                    uint8 * bgra = new uint8[count * 4];
+++                    for (int i = 0; i < count; i++)
+++                    {
+++                        const Color32 & c = img.pixel(i);
+++                        bgra[4 * i + 0] = c.b;
+++                        bgra[4 * i + 1] = c.g;
+++                        bgra[4 * i + 2] = c.r;
+++                        bgra[4 * i + 3] = c.a;
+++                    }
+++                    this->setImage(nvtt::InputFormat_BGRA_8UB, w, h, d, bgra);
+++                    delete [] bgra;
++                 }
++ 
++                 return true;
++@@ -673,15 +687,18 @@ bool Surface::setImage(nvtt::InputFormat format, int w, int h, int d, const void
++ 
++     if (format == InputFormat_BGRA_8UB)
++     {
++-        const Color32 * src = (const Color32 *)data;
+++        // The pixels are stored in BGRA order, independently of the byte
+++        // order of the system, so the components are read one by one
+++        // instead of casting the data to an array of Color32.
+++        const uint8 * src = (const uint8 *)data;
++ 
++         TRY {
++             for (int i = 0; i < count; i++)
++             {
++-                rdst[i] = float(src[i].r) / 255.0f;
++-                gdst[i] = float(src[i].g) / 255.0f;
++-                bdst[i] = float(src[i].b) / 255.0f;
++-                adst[i] = float(src[i].a) / 255.0f;
+++                rdst[i] = float(src[4 * i + 2]) / 255.0f;
+++                gdst[i] = float(src[4 * i + 1]) / 255.0f;
+++                bdst[i] = float(src[4 * i + 0]) / 255.0f;
+++                adst[i] = float(src[4 * i + 3]) / 255.0f;
++             }
++         }
++         CATCH {
+new file mode 100644
+--- /dev/null
++++ b/libraries/source/nvtt/patches/0010-Fix-the-index-permutation-in-the-cluster-fit.patch
+@@ -0,0 +1,178 @@
++--- a/src/src/nvtt/squish/clusterfit.cpp
+++++ b/src/src/nvtt/squish/clusterfit.cpp
++@@ -58,12 +58,14 @@ void ClusterFit::SetColourSet( ColourSet const* colours, int flags )
++ 	Vec3 principle = ComputePrincipleComponent( covariance );
++ 
++ 	// build the list of values
+++	// note: the whole permutation is initialised here, and not just its
+++	// first "count" entries, because the index permutation done when the
+++	// block is written out runs over all 16 entries - see the comment there.
++ 	float dps[16];
+++	for( int i = 0; i < 16; ++i )
+++		m_order[i] = i;
++ 	for( int i = 0; i < count; ++i )
++-	{
++ 		dps[i] = Dot( values[i], principle );
++-		m_order[i] = i;
++-	}
++ 	
++ 	// stable sort
++ 	for( int i = 0; i < count; ++i )
++@@ -196,8 +198,13 @@ void ClusterFit::Compress3( void* block )
++ #endif
++ 	{
++ 		// remap the indices
+++		// note: this loop deliberately runs over all 16 entries instead of
+++		// just the "count" valid ones. Some compilers compute an incorrect
+++		// upper bound for the number of distinct colours in a block and drop
+++		// the last iteration of the loop when its trip count is not a
+++		// compile-time constant, which corrupts the index of one pixel.
++ 		u8 unordered[16];
++-		for( int i = 0; i < count; ++i )
+++		for( int i = 0; i < 16; ++i )
++ 			unordered[m_order[i]] = bestindices[i];
++ 		m_colours->RemapIndices( unordered, bestindices );
++ 		
++@@ -314,8 +321,13 @@ void ClusterFit::Compress4( void* block )
++ #endif
++ 	{
++ 		// remap the indices
+++		// note: this loop deliberately runs over all 16 entries instead of
+++		// just the "count" valid ones. Some compilers compute an incorrect
+++		// upper bound for the number of distinct colours in a block and drop
+++		// the last iteration of the loop when its trip count is not a
+++		// compile-time constant, which corrupts the index of one pixel.
++ 		u8 unordered[16];
++-		for( int i = 0; i < count; ++i )
+++		for( int i = 0; i < 16; ++i )
++ 			unordered[m_order[i]] = bestindices[i];
++ 		m_colours->RemapIndices( unordered, bestindices );
++ 		
++--- a/src/src/nvtt/squish/fastclusterfit.cpp
+++++ b/src/src/nvtt/squish/fastclusterfit.cpp
++@@ -61,12 +61,14 @@ void FastClusterFit::SetColourSet( ColourSet const* colours, int flags )
++ 	Vec3 principle = ComputePrincipleComponent( covariance );
++ 
++ 	// build the list of values
+++	// note: the whole permutation is initialised here, and not just its
+++	// first "count" entries, because the index permutation done when the
+++	// block is written out runs over all 16 entries - see the comment there.
++ 	float dps[16];
+++	for( int i = 0; i < 16; ++i )
+++		m_order[i] = i;
++ 	for( int i = 0; i < count; ++i )
++-	{
++ 		dps[i] = Dot( values[i], principle );
++-		m_order[i] = i;
++-	}
++ 	
++ 	// stable sort
++ 	for( int i = 0; i < count; ++i )
++--- a/src/src/nvtt/squish/weightedclusterfit.cpp
+++++ b/src/src/nvtt/squish/weightedclusterfit.cpp
++@@ -60,12 +60,14 @@ void WeightedClusterFit::SetColourSet( ColourSet const* colours, int flags )
++ 	Vec3 principle = ComputePrincipleComponent( covariance );
++ 
++ 	// build the list of values
+++	// note: the whole permutation is initialised here, and not just its
+++	// first "count" entries, because the index permutation done when the
+++	// block is written out runs over all 16 entries - see the comment there.
++ 	float dps[16];
+++	for( int i = 0; i < 16; ++i )
+++		m_order[i] = i;
++ 	for( int i = 0; i < count; ++i )
++-	{
++ 		dps[i] = Dot( values[i], principle );
++-		m_order[i] = i;
++-	}
++ 	
++ 	// stable sort
++ 	for( int i = 0; i < count; ++i )
++@@ -221,14 +223,19 @@ void WeightedClusterFit::Compress3( void* block )
++ 			for(; i < b0+b1; i++) {
++ 				bestindices[i] = 2;
++ 			}
++-			for(; i < count; i++) {
+++			for(; i < 16; i++) {
++ 				bestindices[i] = 1;
++ 			}
++ 		}
++ 		
++ 		// remap the indices
+++		// note: this loop deliberately runs over all 16 entries instead of
+++		// just the "count" valid ones. Some compilers compute an incorrect
+++		// upper bound for the number of distinct colours in a block and drop
+++		// the last iteration of the loop when its trip count is not a
+++		// compile-time constant, which corrupts the index of one pixel.
++ 		u8 ordered[16];
++-		for( int i = 0; i < count; ++i )
+++		for( int i = 0; i < 16; ++i )
++ 			ordered[m_order[i]] = bestindices[i];
++ 		
++ 		m_colours->RemapIndices( ordered, bestindices );
++@@ -347,14 +354,19 @@ void WeightedClusterFit::Compress4( void* block )
++ 			for(; i < b0+b1+b2; i++) {
++ 				bestindices[i] = 3;
++ 			}
++-			for(; i < count; i++) {
+++			for(; i < 16; i++) {
++ 				bestindices[i] = 1;
++ 			}
++ 		}
++ 		
++ 		// remap the indices
+++		// note: this loop deliberately runs over all 16 entries instead of
+++		// just the "count" valid ones. Some compilers compute an incorrect
+++		// upper bound for the number of distinct colours in a block and drop
+++		// the last iteration of the loop when its trip count is not a
+++		// compile-time constant, which corrupts the index of one pixel.
++ 		u8 ordered[16];
++-		for( int i = 0; i < count; ++i )
+++		for( int i = 0; i < 16; ++i )
++ 			ordered[m_order[i]] = bestindices[i];
++ 		
++         m_colours->RemapIndices( ordered, bestindices );
++@@ -453,14 +465,19 @@ void WeightedClusterFit::Compress3( void* block )
++ 			for(; i < b0+b1; i++) {
++ 				bestindices[i] = 2;
++ 			}
++-			for(; i < count; i++) {
+++			for(; i < 16; i++) {
++ 				bestindices[i] = 1;
++ 			}
++ 		}
++ 		
++ 		// remap the indices
+++		// note: this loop deliberately runs over all 16 entries instead of
+++		// just the "count" valid ones. Some compilers compute an incorrect
+++		// upper bound for the number of distinct colours in a block and drop
+++		// the last iteration of the loop when its trip count is not a
+++		// compile-time constant, which corrupts the index of one pixel.
++ 		u8 ordered[16];
++-		for( int i = 0; i < count; ++i )
+++		for( int i = 0; i < 16; ++i )
++ 			ordered[m_order[i]] = bestindices[i];
++ 		
++         m_colours->RemapIndices( ordered, bestindices );
++@@ -568,14 +585,19 @@ void WeightedClusterFit::Compress4( void* block )
++ 			for(; i < b0+b1+b2; i++) {
++ 				bestindices[i] = 3;
++ 			}
++-			for(; i < count; i++) {
+++			for(; i < 16; i++) {
++ 				bestindices[i] = 1;
++ 			}
++ 		}
++ 		
++ 		// remap the indices
+++		// note: this loop deliberately runs over all 16 entries instead of
+++		// just the "count" valid ones. Some compilers compute an incorrect
+++		// upper bound for the number of distinct colours in a block and drop
+++		// the last iteration of the loop when its trip count is not a
+++		// compile-time constant, which corrupts the index of one pixel.
++ 		u8 ordered[16];
++-		for( int i = 0; i < count; ++i )
+++		for( int i = 0; i < 16; ++i )
++ 			ordered[m_order[i]] = bestindices[i];
++ 
++         m_colours->RemapIndices( ordered, bestindices );
+--- a/source/collada/CommonConvert.h
++++ b/source/collada/CommonConvert.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -24,6 +24,7 @@
+ #include <FUtils/FUError.h>
+ #include <FUtils/Platforms.h>
+ #include <cstddef>
++#include <cstring>
+ #include <exception>
+ #include <libxml/tree.h>
+ #include <memory>
+@@ -130,10 +131,41 @@ private:
+ 
+ void require_(int line, bool value, const char* type, const char* message);
+ 
+-/** Outputs a structure, using sizeof to get the size. */
+-template<typename T> void write(OutputCB& output, const T& data)
++/**
++ * The PMD and PSA file formats store all their numbers in little-endian
++ * byte order, so they have to be written out explicitly - writing the
++ * machine's native byte order would produce files that other machines
++ * cannot read.
++ */
++
++/** Writes a 32-bit unsigned integer in little-endian byte order. */
++inline void writeU32(OutputCB& output, uint32 value)
++{
++	const uint8 bytes[4] = {
++		(uint8)(value),
++		(uint8)(value >> 8),
++		(uint8)(value >> 16),
++		(uint8)(value >> 24),
++	};
++	output((const char*)bytes, sizeof(bytes));
++}
++
++/** Writes a 16-bit unsigned integer in little-endian byte order. */
++inline void writeU16(OutputCB& output, uint16 value)
++{
++	const uint8 bytes[2] = { (uint8)value, (uint8)(value >> 8) };
++	output((const char*)bytes, sizeof(bytes));
++}
++
++/** Writes an array of floats in little-endian byte order. */
++inline void writeFloats(OutputCB& output, const float* values, size_t count)
+ {
+-	output((char*)&data, sizeof(T));
++	for (size_t i = 0; i < count; ++i)
++	{
++		uint32 bits;
++		memcpy(&bits, &values[i], sizeof(bits));
++		writeU32(output, bits);
++	}
+ }
+ 
+ /**
+--- a/source/collada/PMDConvert.cpp
++++ b/source/collada/PMDConvert.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -480,6 +480,15 @@ public:
+ 		propPoints.push_back(root);
+ 	}
+ 
++	/**
++	 * Writes the vertex blend data (bone indices and weights) in the PMD format.
++	 */
++	static void WriteVertexBlend(OutputCB& output, const VertexBlend& blend)
++	{
++		output((const char*)blend.bones, sizeof(blend.bones));
++		writeFloats(output, blend.weights, maxInfluences);
++	}
++
+ 	/**
+ 	 * Writes the model data in the PMD format.
+ 	 */
+@@ -506,8 +515,8 @@ public:
+ 		}
+ 
+ 		output("PSMD", 4);  // magic number
+-		write(output, (uint32)4); // version number
+-		write(output, (uint32)(
++		writeU32(output, 4); // version number
++		writeU32(output, (uint32)(
+ 			// for UVs, we add one uint32 (i.e. 4 bytes) per model that gives the number of
+ 			// texcoord sets in the model, plus 2 floats per new UV
+ 			// pair per vertex (i.e. 8 bytes * number of pairs * vertex count)
+@@ -518,48 +527,49 @@ public:
+ 			)); // data size
+ 
+ 		// Vertex data
+-		write<uint32>(output, (uint32)vertexCount);
+-		write<uint32>(output, (uint32)texcoords.size()); // UV pairs per vertex
++		writeU32(output, (uint32)vertexCount);
++		writeU32(output, (uint32)texcoords.size()); // UV pairs per vertex
+ 		for (size_t i = 0; i < vertexCount; ++i)
+ 		{
+-			output((char*)&position[i*3], 12);
+-			output((char*)&normal  [i*3], 12);
++			writeFloats(output, &position[i*3], 3);
++			writeFloats(output, &normal  [i*3], 3);
+ 
+ 			for (size_t s = 0; s < texcoords.size(); ++s)
+ 			{
+-				output((char*)&texcoords[s][i*2], 8);
++				writeFloats(output, &texcoords[s][i*2], 2);
+ 			}
+ 
+ 			if (boneCount)
+-				write(output, boneWeights[i]);
++				WriteVertexBlend(output, boneWeights[i]);
+ 			else
+-				write(output, noBlend);
++				WriteVertexBlend(output, noBlend);
+ 		}
+ 
+ 		// Face data
+-		write(output, (uint32)faceCount);
++		writeU32(output, (uint32)faceCount);
+ 		for (size_t i = 0; i < indexCount; ++i)
+ 		{
+-			write(output, (uint16)indices[i]);
++			writeU16(output, (uint16)indices[i]);
+ 		}
+ 
+ 		// Bones data
+-		write(output, (uint32)boneCount);
+-		for (size_t i = 0; i < boneCount; ++i)
++		writeU32(output, (uint32)boneCount);
++		for (const BoneTransform& transform : boneTransforms)
+ 		{
+-			output((char*)&boneTransforms[i], 7*4);
++			writeFloats(output, transform.translation, 3);
++			writeFloats(output, transform.orientation, 4);
+ 		}
+ 
+ 		// Prop points data
+-		write(output, (uint32)propPoints.size());
++		writeU32(output, (uint32)propPoints.size());
+ 		for (size_t i = 0; i < propPoints.size(); ++i)
+ 		{
+ 			uint32 nameLen = (uint32)propPoints[i].name.length();
+-			write(output, nameLen);
++			writeU32(output, nameLen);
+ 			output(propPoints[i].name.c_str(), nameLen);
+-			write(output, propPoints[i].translation);
+-			write(output, propPoints[i].orientation);
+-			write(output, propPoints[i].bone);
++			writeFloats(output, propPoints[i].translation, 3);
++			writeFloats(output, propPoints[i].orientation, 4);
++			output((const char*)&propPoints[i].bone, 1);
+ 		}
+ 	}
+ 
+--- a/source/collada/PSAConvert.cpp
++++ b/source/collada/PSAConvert.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -158,8 +158,8 @@ public:
+ 	static void WritePSA(OutputCB& output, size_t frameCount, size_t boneCount, const std::vector<BoneTransform>& boneTransforms)
+ 	{
+ 		output("PSSA", 4);  // magic number
+-		write(output, (uint32)1); // version number
+-		write(output, (uint32)(
++		writeU32(output, 1); // version number
++		writeU32(output, (uint32)(
+ 			4 + 0 + // name
+ 			4 + // frameLength
+ 			4 + 4 + // numBones, numFrames
+@@ -167,17 +167,19 @@ public:
+ 			)); // data size
+ 
+ 		// Name
+-		write(output, (uint32)0);
++		writeU32(output, 0);
+ 
+ 		// Frame length
+-		write(output, 1000.f/30.f);
++		const float frameLength = 1000.f/30.f;
++		writeFloats(output, &frameLength, 1);
+ 
+-		write(output, (uint32)boneCount);
+-		write(output, (uint32)frameCount);
++		writeU32(output, (uint32)boneCount);
++		writeU32(output, (uint32)frameCount);
+ 
+ 		for (size_t i = 0; i < boneCount*frameCount; ++i)
+ 		{
+-			output((char*)&boneTransforms[i], 7*4);
++			writeFloats(output, boneTransforms[i].translation, 3);
++			writeFloats(output, boneTransforms[i].orientation, 4);
+ 		}
+ 	}
+ 
+--- a/source/graphics/MapGenerator.cpp
++++ b/source/graphics/MapGenerator.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -22,6 +22,7 @@
+ #include "graphics/MapIO.h"
+ #include "graphics/Patch.h"
+ #include "graphics/Terrain.h"
++#include "lib/byte_order.h"
+ #include "lib/code_annotation.h"
+ #include "lib/file/vfs/vfs_path.h"
+ #include "lib/file/vfs/vfs_util.h"
+@@ -237,7 +238,7 @@ private:
+ 		// unpack heightmap
+ 		std::vector<u16> heightmap;
+ 		heightmap.resize(SQR(verticesPerSide));
+-		unpacker.UnpackRaw(&heightmap[0], SQR(verticesPerSide) * sizeof(u16));
++		unpacker.UnpackRawU16(&heightmap[0], SQR(verticesPerSide));
+ 
+ 		// unpack texture names
+ 		size_t textureCount = unpacker.UnpackSize();
+@@ -255,6 +256,14 @@ private:
+ 		std::vector<CMapIO::STileDesc> tiles;
+ 		tiles.resize(size_t(SQR(tilesPerSide)));
+ 		unpacker.UnpackRaw(&tiles[0], sizeof(CMapIO::STileDesc) * tiles.size());
++		// the tile descriptors contain 16- and 32-bit integers, so they have
++		// to be converted from the file's little-endian byte order
++		for (size_t i = 0; i < tiles.size(); ++i)
++		{
++			swap16_array(&tiles[i].m_Tex1Index, 1);
++			swap16_array(&tiles[i].m_Tex2Index, 1);
++			swap32_array(&tiles[i].m_Priority, 1);
++		}
+ 
+ 		// reorder by patches and store and save texture IDs per tile
+ 		std::vector<u16> textureIDs;
+--- a/source/graphics/MapReader.cpp
++++ b/source/graphics/MapReader.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -31,6 +31,7 @@
+ #include "graphics/TerrainTextureEntry.h"
+ #include "graphics/TerrainTextureManager.h"
+ #include "lib/alignment.h"
++#include "lib/byte_order.h"
+ #include "lib/code_annotation.h"
+ #include "lib/code_generation.h"
+ #include "lib/debug.h"
+@@ -319,7 +320,7 @@ int CMapReader::UnpackTerrain()
+ 		// unpack heightmap [600us]
+ 		size_t verticesPerSide = m_PatchesPerSide*PATCH_SIZE+1;
+ 		m_Heightmap.resize(SQR(verticesPerSide));
+-		unpacker.UnpackRaw(&m_Heightmap[0], SQR(verticesPerSide)*sizeof(u16));
++		unpacker.UnpackRawU16(&m_Heightmap[0], SQR(verticesPerSide));
+ 
+ 		// unpack # textures
+ 		num_terrain_tex = unpacker.UnpackSize();
+@@ -347,6 +348,14 @@ int CMapReader::UnpackTerrain()
+ 	ssize_t tilesPerSide = m_PatchesPerSide*PATCH_SIZE;
+ 	m_Tiles.resize(size_t(SQR(tilesPerSide)));
+ 	unpacker.UnpackRaw(&m_Tiles[0], sizeof(STileDesc)*m_Tiles.size());
++	// the tile descriptors contain 16- and 32-bit integers, so they have
++	// to be converted from the file's little-endian byte order
++	for (size_t i = 0; i < m_Tiles.size(); ++i)
++	{
++		swap16_array(&m_Tiles[i].m_Tex1Index, 1);
++		swap16_array(&m_Tiles[i].m_Tex2Index, 1);
++		swap32_array(&m_Tiles[i].m_Priority, 1);
++	}
+ 
+ 	// reset generator state.
+ 	cur_terrain_tex = 0;
+--- a/source/graphics/MapWriter.cpp
++++ b/source/graphics/MapWriter.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -27,6 +27,7 @@
+ #include "graphics/Patch.h"
+ #include "graphics/Terrain.h"
+ #include "graphics/TerrainTextureEntry.h"
++#include "lib/byte_order.h"
+ #include "lib/debug.h"
+ #include "lib/path.h"
+ #include "lib/posix/posix_types.h"
+@@ -65,6 +66,7 @@
+ #include <map>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ ///////////////////////////////////////////////////////////////////////////////////////////////////
+ // CMapWriter constructor: nothing to do at the minute
+@@ -181,7 +183,7 @@ void CMapWriter::PackTerrain(CFilePacker& packer, CTerrain* pTerrain)
+ 	packer.PackSize(mapsize);
+ 
+ 	// pack heightmap
+-	packer.PackRaw(pTerrain->GetHeightMap(),sizeof(u16)*SQR(pTerrain->GetVerticesPerSide()));
++	packer.PackRawU16(pTerrain->GetHeightMap(), SQR(pTerrain->GetVerticesPerSide()));
+ 
+ 	// the list of textures used by map
+ 	std::vector<CStr> terrainTextures;
+@@ -198,7 +200,18 @@ void CMapWriter::PackTerrain(CFilePacker& packer, CTerrain* pTerrain)
+ 		packer.PackString(terrainTextures[i]);
+ 
+ 	// pack tile data
+-	packer.PackRaw(&tiles[0],sizeof(STileDesc)*tiles.size());
++	{
++		// the tile descriptors contain 16- and 32-bit integers, so they have
++		// to be converted to the file's little-endian byte order
++		std::vector<STileDesc> tmp = tiles;
++		for (size_t i = 0; i < tmp.size(); ++i)
++		{
++			swap16_array(&tmp[i].m_Tex1Index, 1);
++			swap16_array(&tmp[i].m_Tex2Index, 1);
++			swap32_array(&tmp[i].m_Priority, 1);
++		}
++		packer.PackRaw(&tmp[0], sizeof(STileDesc)*tmp.size());
++	}
+ }
+ 
+ void CMapWriter::WriteXML(const VfsPath& filename,
+--- a/source/graphics/ModelDef.cpp
++++ b/source/graphics/ModelDef.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -20,6 +20,7 @@
+ #include "ModelDef.h"
+ 
+ #include "graphics/SkeletonAnimDef.h"
++#include "lib/byte_order.h"
+ #include "lib/debug.h"
+ #include "lib/sysdep/arch/x86_x64/simd.h"
+ #include "lib/sysdep/compiler.h"
+@@ -31,6 +32,7 @@
+ #include <memory>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ #if COMPILER_HAS_SSE
+ # include <xmmintrin.h>
+@@ -349,28 +351,38 @@ CModelDef* CModelDef::Load(const VfsPath& filename, const VfsPath& name)
+ 
+ 	for (size_t i = 0; i < mdef->m_NumVertices; ++i)
+ 	{
+-		unpacker.UnpackRaw(&mdef->m_pVertices[i].m_Coords, 12);
+-		unpacker.UnpackRaw(&mdef->m_pVertices[i].m_Norm, 12);
++		unpacker.UnpackRawFloats(&mdef->m_pVertices[i].m_Coords.X, 3);
++		unpacker.UnpackRawFloats(&mdef->m_pVertices[i].m_Norm.X, 3);
+ 
+ 		for (size_t s = 0; s < mdef->m_NumUVsPerVertex; ++s)
+ 		{
+ 			float uv[2];
+-			unpacker.UnpackRaw(&uv[0], 8);
++			unpacker.UnpackRawFloats(&uv[0], 2);
+ 			mdef->m_UVCoordinates.emplace_back(uv[0], uv[1]);
+ 		}
+ 
+ 		unpacker.UnpackRaw(&mdef->m_pVertices[i].m_Blend, sizeof(SVertexBlend));
++		// the blend data mixes byte-sized bone indices with float weights,
++		// so only the weights need converting
++		swap32_array(mdef->m_pVertices[i].m_Blend.m_Weight, SVertexBlend::SIZE);
+ 	}
+ 
+ 	mdef->m_NumFaces = unpacker.UnpackSize();
+ 	mdef->m_pFaces=new SModelFace[mdef->m_NumFaces];
+ 	unpacker.UnpackRaw(mdef->m_pFaces,sizeof(SModelFace)*mdef->m_NumFaces);
++	for (size_t i = 0; i < mdef->m_NumFaces; ++i)
++		swap16_array(mdef->m_pFaces[i].m_Verts, 3);
+ 
+ 	mdef->m_NumBones = unpacker.UnpackSize();
+ 	if (mdef->m_NumBones)
+ 	{
+ 		mdef->m_Bones=new CBoneState[mdef->m_NumBones];
+ 		unpacker.UnpackRaw(mdef->m_Bones,mdef->m_NumBones*sizeof(CBoneState));
++		for (size_t i = 0; i < mdef->m_NumBones; ++i)
++		{
++			swap32_array(&mdef->m_Bones[i].m_Translation.X, 3);
++			swap32_array(&mdef->m_Bones[i].m_Rotation.m_V.X, 4);
++		}
+ 
+ 		mdef->m_pBlendIndices = new size_t[mdef->m_NumVertices];
+ 		std::vector<SVertexBlend> blends;
+@@ -414,8 +426,8 @@ CModelDef* CModelDef::Load(const VfsPath& filename, const VfsPath& name)
+ 			for (size_t i = 0; i < numPropPoints; i++)
+ 			{
+ 				unpacker.UnpackString(mdef->m_PropPoints[i].m_Name);
+-				unpacker.UnpackRaw(&mdef->m_PropPoints[i].m_Position.X, sizeof(mdef->m_PropPoints[i].m_Position));
+-				unpacker.UnpackRaw(&mdef->m_PropPoints[i].m_Rotation.m_V.X, sizeof(mdef->m_PropPoints[i].m_Rotation));
++				unpacker.UnpackRawFloats(&mdef->m_PropPoints[i].m_Position.X, 3);
++				unpacker.UnpackRawFloats(&mdef->m_PropPoints[i].m_Rotation.m_V.X, 4);
+ 				unpacker.UnpackRaw(&mdef->m_PropPoints[i].m_BoneIndex, sizeof(mdef->m_PropPoints[i].m_BoneIndex));
+ 
+ 				// build prop point transform
+@@ -485,24 +497,53 @@ void CModelDef::Save(const VfsPath& filename, const CModelDef* mdef)
+ 	// pack everything up
+ 	const size_t numVertices = mdef->GetNumVertices();
+ 	packer.PackSize(numVertices);
+-	packer.PackRaw(mdef->GetVertices(), sizeof(SModelVertex) * numVertices);
++	{
++		// convert the float members of each vertex to little-endian
++		std::vector<SModelVertex> verts(mdef->GetVertices(), mdef->GetVertices() + numVertices);
++		for (size_t i = 0; i < numVertices; ++i)
++		{
++			swap32_array(&verts[i].m_Coords.X, 3);
++			swap32_array(&verts[i].m_Norm.X, 3);
++			swap32_array(verts[i].m_Blend.m_Weight, SVertexBlend::SIZE);
++		}
++		packer.PackRaw(verts.data(), sizeof(SModelVertex) * numVertices);
++	}
+ 
+ 	const size_t numFaces = mdef->GetNumFaces();
+ 	packer.PackSize(numFaces);
+-	packer.PackRaw(mdef->GetFaces(), sizeof(SModelFace) * numFaces);
++	{
++		std::vector<SModelFace> faces(mdef->GetFaces(), mdef->GetFaces() + numFaces);
++		for (size_t i = 0; i < numFaces; ++i)
++			swap16_array(faces[i].m_Verts, 3);
++		packer.PackRaw(faces.data(), sizeof(SModelFace) * numFaces);
++	}
+ 
+ 	const size_t numBones = mdef->m_NumBones;
+ 	packer.PackSize(numBones);
+ 	if (numBones)
+-		packer.PackRaw(mdef->m_Bones, sizeof(CBoneState) * numBones);
++	{
++		std::vector<CBoneState> bones(mdef->m_Bones, mdef->m_Bones + numBones);
++		for (size_t i = 0; i < numBones; ++i)
++		{
++			swap32_array(&bones[i].m_Translation.X, 3);
++			swap32_array(&bones[i].m_Rotation.m_V.X, 4);
++		}
++		packer.PackRaw(bones.data(), sizeof(CBoneState) * numBones);
++	}
+ 
+ 	const size_t numPropPoints = mdef->m_PropPoints.size();
+ 	packer.PackSize(numPropPoints);
+ 	for (size_t i = 0; i < numPropPoints; i++)
+ 	{
+ 		packer.PackString(mdef->m_PropPoints[i].m_Name);
+-		packer.PackRaw(&mdef->m_PropPoints[i].m_Position.X, sizeof(mdef->m_PropPoints[i].m_Position));
+-		packer.PackRaw(&mdef->m_PropPoints[i].m_Rotation.m_V.X, sizeof(mdef->m_PropPoints[i].m_Rotation));
++		{
++			CVector3D pos = mdef->m_PropPoints[i].m_Position;
++			CQuaternion rot = mdef->m_PropPoints[i].m_Rotation;
++			swap32_array(&pos.X, 3);
++			swap32_array(&rot.m_V.X, 4);
++			packer.PackRaw(&pos.X, sizeof(pos));
++			packer.PackRaw(&rot.m_V.X, sizeof(rot));
++		}
+ 		packer.PackRaw(&mdef->m_PropPoints[i].m_BoneIndex, sizeof(mdef->m_PropPoints[i].m_BoneIndex));
+ 	}
+ 
+--- a/source/graphics/SkeletonAnimDef.cpp
++++ b/source/graphics/SkeletonAnimDef.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2021 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -22,12 +22,15 @@
+ #include "precompiled.h"
+ 
+ #include "SkeletonAnimDef.h"
++#include "lib/byte_order.h"
+ #include "maths/MathUtil.h"
+ #include "maths/Matrix3D.h"
+ #include "ps/CStr.h"
+ #include "ps/CLogger.h"
+ #include "ps/FileIo.h"
+ 
++#include <vector>
++
+ namespace
+ {
+ // Start IDs at 1 to leave 0 as a special value.
+@@ -117,11 +120,17 @@ std::unique_ptr<CSkeletonAnimDef> CSkeletonAnimDef::Load(const VfsPath& filename
+ 	try {
+ 		CStr name; // unused - just here to maintain compatibility with the animation files
+ 		unpacker.UnpackString(name);
+-		unpacker.UnpackRaw(&anim->m_FrameTime,sizeof(anim->m_FrameTime));
++		unpacker.UnpackRawFloats(&anim->m_FrameTime, 1);
+ 		anim->m_NumKeys = unpacker.UnpackSize();
+ 		anim->m_NumFrames = unpacker.UnpackSize();
+ 		anim->m_Keys.resize(anim->m_NumKeys*anim->m_NumFrames);
+ 		unpacker.UnpackRaw(anim->m_Keys.data(), anim->m_Keys.size() * sizeof(decltype(anim->m_Keys)::value_type));
++		// convert the float members of each key to the native byte order
++		for (auto& key : anim->m_Keys)
++		{
++			swap32_array(&key.m_Translation.X, 3);
++			swap32_array(&key.m_Rotation.m_V.X, 4);
++		}
+ 	} catch (PSERROR_File&) {
+ 		anim.reset();
+ 		throw;
+@@ -138,12 +147,21 @@ void CSkeletonAnimDef::Save(const VfsPath& pathname, const CSkeletonAnimDef& ani
+ 
+ 	// pack up all the data
+ 	packer.PackString("");
+-	packer.PackRaw(&anim.m_FrameTime,sizeof(anim.m_FrameTime));
++	packer.PackRawFloats(&anim.m_FrameTime, 1);
+ 	const size_t numKeys = anim.m_NumKeys;
+ 	packer.PackSize(numKeys);
+ 	const size_t numFrames = anim.m_NumFrames;
+ 	packer.PackSize(numFrames);
+-	packer.PackRaw(anim.m_Keys.data(), anim.m_Keys.size() * sizeof(decltype(anim.m_Keys)::value_type));
++	{
++		// convert the float members of each key to little-endian
++		std::vector<Key> keys(anim.m_Keys);
++		for (auto& key : keys)
++		{
++			swap32_array(&key.m_Translation.X, 3);
++			swap32_array(&key.m_Rotation.m_V.X, 4);
++		}
++		packer.PackRaw(keys.data(), keys.size() * sizeof(decltype(keys)::value_type));
++	}
+ 
+ 	// now write it
+ 	packer.Write(pathname);
+--- a/source/graphics/tests/test_Color.h
++++ b/source/graphics/tests/test_Color.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -101,9 +101,15 @@ private:
+ 	void CheckColor(int r, int g, int b, u32 expected)
+ 	{
+ 		SColor4ub colorStruct = ConvertRGBColorTo4ub(RGBColor(r,g,b));
+-		u32 actual;
+-		memcpy(&actual, &colorStruct, sizeof(u32));
+-		expected |= 0xff000000;	// ConvertRGBColorTo4ub sets alpha to opaque
+-		TS_ASSERT_EQUALS(expected, actual);
++		// Compare the bytes, not a u32: the components are always stored in
++		// R,G,B,A order, but the byte order of a u32 depends on the machine.
++		const u8 expectedBytes[4] =
++		{
++			(u8)(expected & 0xff),
++			(u8)((expected >> 8) & 0xff),
++			(u8)((expected >> 16) & 0xff),
++			0xff	// ConvertRGBColorTo4ub sets alpha to opaque
++		};
++		TS_ASSERT_SAME_DATA(&colorStruct, expectedBytes, sizeof(expectedBytes));
+ 	}
+ };
+new file mode 100644
+--- /dev/null
++++ b/source/graphics/tests/test_ModelDef.h
+@@ -0,0 +1,239 @@
++/* Copyright (C) 2026 Wildfire Games.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included
++ * in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#include "lib/self_test.h"
++
++#include "graphics/ModelDef.h"
++#include "graphics/SkeletonAnimDef.h"
++#include "lib/byte_order.h"
++#include "lib/file/file_system.h"
++#include "lib/file/io/io.h"
++#include "lib/file/vfs/vfs.h"
++#include "lib/os_path.h"
++#include "lib/status.h"
++#include "lib/types.h"
++#include "maths/Vector2D.h"
++#include "ps/Filesystem.h"
++
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++// The PSMD and PSSA file formats store all their numbers in little-endian
++// byte order, so that the files can be read on any machine.
++
++namespace
++{
++	// appends a 32-bit integer in little-endian byte order
++	void AppendU32(std::vector<u8>& data, u32 value)
++	{
++		u8 buf[4];
++		write_le32(buf, value);
++		data.insert(data.end(), buf, buf + sizeof(buf));
++	}
++
++	// appends a 32-bit float in little-endian byte order
++	void AppendFloat(std::vector<u8>& data, float value)
++	{
++		u32 bits;
++		static_assert(sizeof(bits) == sizeof(value), "float must be 32 bits wide");
++		memcpy(&bits, &value, sizeof(bits));
++		AppendU32(data, bits);
++	}
++
++	// appends a 16-bit integer in little-endian byte order
++	void AppendU16(std::vector<u8>& data, u16 value)
++	{
++		u8 buf[2];
++		write_le16(buf, value);
++		data.insert(data.end(), buf, buf + sizeof(buf));
++	}
++
++	// appends the header that all the files in this format start with
++	void AppendHeader(std::vector<u8>& data, const char magic[4], u32 version)
++	{
++		data.insert(data.end(), magic, magic + 4);
++		AppendU32(data, version);
++		AppendU32(data, 0); // payload size, filled in later
++	}
++
++	// fills in the payload size in the header
++	void SetPayloadSize(std::vector<u8>& data)
++	{
++		const u32 payloadSize = (u32)(data.size() - 12);
++		write_le32(&data[8], payloadSize);
++	}
++}
++
++class TestModelDef : public CxxTest::TestSuite
++{
++	OsPath m_TestDir;
++
++public:
++	void setUp()
++	{
++		g_VFS = CreateVfs();
++
++		m_TestDir = DataDir() / "mods" / "_test.modeldef" / "";
++		TS_ASSERT_EQUALS(INFO::OK, CreateDirectories(m_TestDir, 0700, false));
++		TS_ASSERT_OK(g_VFS->Mount(L"", m_TestDir));
++	}
++
++	void tearDown()
++	{
++		g_VFS.reset();
++
++		DeleteDirectory(m_TestDir);
++	}
++
++	// Builds a PSMD file with a single vertex and a single face.
++	static std::vector<u8> MakePmd()
++	{
++		std::vector<u8> data;
++		AppendHeader(data, "PSMD", 3);
++
++		// one vertex
++		AppendU32(data, 1);
++
++		// .. position
++		AppendFloat(data, 1.0f);
++		AppendFloat(data, 2.0f);
++		AppendFloat(data, 3.0f);
++		// .. normal
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 1.0f);
++		// .. UV coordinates (one UV set per vertex)
++		AppendFloat(data, 0.25f);
++		AppendFloat(data, 0.75f);
++		// .. bone indices (four bytes, not byte-order dependent)
++		data.push_back(0xff);
++		data.push_back(0xff);
++		data.push_back(0xff);
++		data.push_back(0xff);
++		// .. blend weights
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 0.0f);
++
++		// one face
++		AppendU32(data, 1);
++		AppendU16(data, 0);
++		AppendU16(data, 0);
++		AppendU16(data, 0);
++
++		// no bones
++		AppendU32(data, 0);
++
++		// no prop points
++		AppendU32(data, 0);
++
++		SetPayloadSize(data);
++		return data;
++	}
++
++	void test_load_model()
++	{
++		const std::vector<u8> data = MakePmd();
++		TS_ASSERT_EQUALS(INFO::OK, io::Store(m_TestDir / "test.pmd", data.data(), data.size()));
++
++		std::unique_ptr<CModelDef> modeldef(CModelDef::Load(VfsPath("test.pmd"), VfsPath("test")));
++
++		TS_ASSERT_EQUALS(modeldef->GetNumVertices(), (size_t)1);
++		TS_ASSERT_EQUALS(modeldef->GetNumUVsPerVertex(), (size_t)1);
++
++		const SModelVertex* vertex = modeldef->GetVertices();
++		TS_ASSERT_EQUALS(vertex->m_Coords.X, 1.0f);
++		TS_ASSERT_EQUALS(vertex->m_Coords.Y, 2.0f);
++		TS_ASSERT_EQUALS(vertex->m_Coords.Z, 3.0f);
++		TS_ASSERT_EQUALS(vertex->m_Norm.X, 0.0f);
++		TS_ASSERT_EQUALS(vertex->m_Norm.Y, 0.0f);
++		TS_ASSERT_EQUALS(vertex->m_Norm.Z, 1.0f);
++		TS_ASSERT_EQUALS(vertex->m_Blend.m_Weight[0], 0.0f);
++		TS_ASSERT_EQUALS(vertex->m_Blend.m_Weight[3], 0.0f);
++
++		TS_ASSERT_EQUALS(modeldef->GetUVCoordinates().size(), (size_t)1);
++		TS_ASSERT_EQUALS(modeldef->GetUVCoordinates()[0].X, 0.25f);
++		TS_ASSERT_EQUALS(modeldef->GetUVCoordinates()[0].Y, 0.75f);
++
++		TS_ASSERT_EQUALS(modeldef->GetNumFaces(), (size_t)1);
++		const SModelFace* face = modeldef->GetFaces();
++		TS_ASSERT_EQUALS(face->m_Verts[0], (u16)0);
++		TS_ASSERT_EQUALS(face->m_Verts[1], (u16)0);
++		TS_ASSERT_EQUALS(face->m_Verts[2], (u16)0);
++
++		TS_ASSERT_EQUALS(modeldef->GetNumBones(), (size_t)0);
++	}
++
++	// Builds a PSSA file with a single key.
++	static std::vector<u8> MakePsa()
++	{
++		std::vector<u8> data;
++		AppendHeader(data, "PSSA", 1);
++
++		// empty name
++		AppendU32(data, 0);
++
++		// frame time
++		AppendFloat(data, 33.3333f);
++
++		// one key, one frame
++		AppendU32(data, 1);
++		AppendU32(data, 1);
++
++		// .. translation
++		AppendFloat(data, 1.0f);
++		AppendFloat(data, 2.0f);
++		AppendFloat(data, 3.0f);
++		// .. rotation
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 0.0f);
++		AppendFloat(data, 1.0f);
++
++		SetPayloadSize(data);
++		return data;
++	}
++
++	void test_load_animation()
++	{
++		const std::vector<u8> data = MakePsa();
++		TS_ASSERT_EQUALS(INFO::OK, io::Store(m_TestDir / "test.psa", data.data(), data.size()));
++
++		std::unique_ptr<CSkeletonAnimDef> anim = CSkeletonAnimDef::Load(VfsPath("test.psa"));
++
++		TS_ASSERT_EQUALS(anim->GetNumKeys(), (size_t)1);
++		TS_ASSERT_EQUALS(anim->GetNumFrames(), (size_t)1);
++		TS_ASSERT(anim->GetFrameTime() > 33.3f && anim->GetFrameTime() < 33.4f);
++
++		const CBoneState& key = anim->GetKey(0, 0);
++		TS_ASSERT_EQUALS(key.m_Translation.X, 1.0f);
++		TS_ASSERT_EQUALS(key.m_Translation.Y, 2.0f);
++		TS_ASSERT_EQUALS(key.m_Translation.Z, 3.0f);
++		TS_ASSERT_EQUALS(key.m_Rotation.m_V.X, 0.0f);
++		TS_ASSERT_EQUALS(key.m_Rotation.m_V.Y, 0.0f);
++		TS_ASSERT_EQUALS(key.m_Rotation.m_V.Z, 0.0f);
++		TS_ASSERT_EQUALS(key.m_Rotation.m_W, 1.0f);
++	}
++};
+--- a/source/lib/byte_order.cpp
++++ b/source/lib/byte_order.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining
+  * a copy of this software and associated documentation files (the
+@@ -149,6 +149,44 @@ void write_be64(void* p, u64 x)
+ }
+ 
+ 
++void swap16_array(void* data, size_t count)
++{
++#if BYTE_ORDER == BIG_ENDIAN
++	u8* p = (u8*)data;
++	while (count-- > 0)
++	{
++		u16 v;
++		memcpy(&v, p, sizeof(v));
++		v = swap16(v);
++		memcpy(p, &v, sizeof(v));
++		p += sizeof(v);
++	}
++#else
++	(void)data;
++	(void)count;
++#endif
++}
++
++
++void swap32_array(void* data, size_t count)
++{
++#if BYTE_ORDER == BIG_ENDIAN
++	u8* p = (u8*)data;
++	while (count-- > 0)
++	{
++		u32 v;
++		memcpy(&v, p, sizeof(v));
++		v = swap32(v);
++		memcpy(p, &v, sizeof(v));
++		p += sizeof(v);
++	}
++#else
++	(void)data;
++	(void)count;
++#endif
++}
++
++
+ u64 movzx_le64(const u8* p, size_t size_bytes)
+ {
+ 	u64 number = 0;
+@@ -202,3 +240,15 @@ i64 movsx_be64(const u8* p, size_t size_bytes)
+ 	const u64 number = movzx_be64(p, size_bytes);
+ 	return SignExtend(number, size_bytes);
+ }
++
++
++BGRAMasks GetBGRAMasks()
++{
++#if BYTE_ORDER == BIG_ENDIAN
++	// the value is blue << 24 | green << 16 | red << 8 | alpha
++	return { 0x0000FF00, 0x00FF0000, 0xFF000000, 0x000000FF };
++#else
++	// the value is alpha << 24 | red << 16 | green << 8 | blue
++	return { 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000 };
++#endif
++}
+--- a/source/lib/byte_order.h
++++ b/source/lib/byte_order.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining
+  * a copy of this software and associated documentation files (the
+@@ -33,10 +33,25 @@
+ #include <cstddef>
+ 
+ // detect byte order via predefined macros.
++//
++// Some architectures exist in both endianness flavours (ppc64/ppc64le,
++// arm/armeb, mips/mipsel), so the architecture alone does not tell us the
++// byte order - the compiler's own macros do. Those are authoritative, so
++// prefer them and only fall back to guessing from the architecture.
+ #ifndef BYTE_ORDER
+ # define LITTLE_ENDIAN 0x4321
+ # define BIG_ENDIAN    0x1234
+-# if ARCH_IA32 || ARCH_IA64 || ARCH_AMD64 || ARCH_ALPHA || ARCH_ARM || ARCH_AARCH64 || ARCH_MIPS || ARCH_E2K || ARCH_PPC64 || defined(__LITTLE_ENDIAN__)
++# if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__)
++#  if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++#   define BYTE_ORDER BIG_ENDIAN
++#  else
++#   define BYTE_ORDER LITTLE_ENDIAN
++#  endif
++# elif defined(__BIG_ENDIAN__) || defined(__ARMEB__) || defined(__MIPSEB__) || defined(__AARCH64EB__)
++#  define BYTE_ORDER BIG_ENDIAN
++# elif defined(__LITTLE_ENDIAN__) || defined(__ARMEL__) || defined(__MIPSEL__) || defined(__AARCH64EL__)
++#  define BYTE_ORDER LITTLE_ENDIAN
++# elif ARCH_IA32 || ARCH_IA64 || ARCH_AMD64 || ARCH_ALPHA || ARCH_ARM || ARCH_AARCH64 || ARCH_MIPS || ARCH_E2K || ARCH_PPC64
+ #  define BYTE_ORDER LITTLE_ENDIAN
+ # else
+ #  define BYTE_ORDER BIG_ENDIAN
+@@ -130,6 +145,38 @@ i64 movsx_le64(const u8* p, size_t size);
+ i64 movsx_be64(const u8* p, size_t size);
+ 
+ 
++/**
++ * The masks of a 32-bit pixel whose bytes are in BGRA order (blue, green,
++ * red, alpha), which is the order in which 0 A.D. stores its textures.
++ *
++ * APIs such as SDL describe the layout of a pixel with masks of the 32-bit
++ * value, so the masks depend on the byte order of the machine: on a
++ * big-endian machine the bytes are at the other end of the value.
++ **/
++struct BGRAMasks
++{
++	u32 r, g, b, a;
++};
++
++/// the masks of a 32-bit pixel in BGRA byte order, see BGRAMasks.
++BGRAMasks GetBGRAMasks();
++
++
++/**
++ * byte-swap an array of 16-bit values in place.
++ * this is a no-op on little-endian machines.
++ *
++ * the data does not have to be aligned, and is interpreted as an array of
++ * unsigned 16-bit integers. Note that the byte order of a float is defined
++ * by the byte order of the integer of the same width, so this can also be
++ * used on arrays of IEEE-754 floats.
++ **/
++void swap16_array(void* data, size_t count);
++
++/// byte-swap an array of 32-bit values in place, see swap16_array.
++void swap32_array(void* data, size_t count);
++
++
+ #if MSC_VERSION
+ extern unsigned short _byteswap_ushort(unsigned short);
+ extern unsigned long _byteswap_ulong(unsigned long);
+--- a/source/lib/file/archive/archive_zip.cpp
++++ b/source/lib/file/archive/archive_zip.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining
+  * a copy of this software and associated documentation files (the
+@@ -131,7 +131,7 @@ public:
+ 		const std::string pathnameUTF8 = utf8_from_wstring(pathname.string());
+ 		const size_t pathnameSize = pathnameUTF8.length();
+ 
+-		m_magic     = lfh_magic;
++		m_magic     = to_le32(lfh_magic);
+ 		m_x1        = to_le16(0);
+ 		m_flags     = to_le16(0);
+ 		m_method    = to_le16(u16_from_larger(method));
+@@ -147,7 +147,7 @@ public:
+ 
+ 	size_t Size() const
+ 	{
+-		ENSURE(m_magic == lfh_magic);
++		ENSURE(read_le32(&m_magic) == lfh_magic);
+ 		size_t size = sizeof(LFH);
+ 		size += read_le16(&m_fn_len);
+ 		size += read_le16(&m_e_len);
+@@ -179,7 +179,7 @@ public:
+ 		const std::string pathnameUTF8 = utf8_from_wstring(pathname.string());
+ 		const size_t pathnameLength = pathnameUTF8.length();
+ 
+-		m_magic     = cdfh_magic;
++		m_magic     = to_le32(cdfh_magic);
+ 		m_x1        = to_le32(0);
+ 		m_flags     = to_le16(0);
+ 		m_method    = to_le16(u16_from_larger(method));
+@@ -269,7 +269,7 @@ class ECDR
+ public:
+ 	void Init(size_t cd_numEntries, off_t cd_ofs, size_t cd_size)
+ 	{
+-		m_magic         = ecdr_magic;
++		m_magic         = to_le32(ecdr_magic);
+ 		m_diskNum       = to_le16(0);
+ 		m_cd_diskNum    = to_le16(0);
+ 		m_cd_numEntriesOnDisk = to_le16(u16_from_larger(cd_numEntries));
+@@ -516,8 +516,8 @@ private:
+ 		// scanning within the buffer was necessary.)
+ 		for(const u8* p = start; p <= buf+size-recordSize; p++)
+ 		{
+-			// found it
+-			if(*(u32*)p == magic)
++			// found it (the signature is stored in little-endian order)
++			if(read_le32(p) == magic)
+ 			{
+ 				ENSURE(p == start);	// otherwise, the archive is a bit broken
+ 				return p;
+@@ -552,7 +552,7 @@ private:
+ 		for (off_t commentSize = 0; commentSize <= offsetInBlock && !ecdr; ++commentSize)
+ 		{
+ 			const u8 *pECDRTest = buf + offsetInBlock - commentSize;
+-			if (*reinterpret_cast<const u32*>(pECDRTest) == ecdr_magic)
++			if (read_le32(pECDRTest) == ecdr_magic)
+ 			{
+ 				// Signature matches, test whether comment
+ 				// fills up the whole space following the
+--- a/source/lib/file/archive/tests/test_archive_zip.h
++++ b/source/lib/file/archive/tests/test_archive_zip.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining
+  * a copy of this software and associated documentation files (the
+@@ -108,6 +108,39 @@ public:
+ 		TS_ASSERT_EQUALS("buildzipwithcomment.sh", g_ResultBuffer);
+ 	}
+ 
++	void test_write_zip()
++	{
++		OsPath testDir = MOD_PATH / "file" / "archive";
++		OsPath testPath = testDir / "write.zip";
++
++		TS_ASSERT_EQUALS(INFO::OK, CreateDirectories(testDir, 0700, false));
++
++		const char contents[] = "hello world";
++		{
++			PIArchiveWriter writer = CreateArchiveWriter_Zip(testPath, false);
++			TS_ASSERT_DIFFERS(nullptr, writer);
++			TS_ASSERT_EQUALS(INFO::OK, writer->AddMemory((const u8*)contents, sizeof(contents)-1, 1000000000, Path("hello.txt")));
++		} // the archive is written out when the writer is destroyed
++
++		// The signature of the local file header must be stored as the
++		// bytes "PK\x03\x04", regardless of the machine's byte order.
++		u8 sig[4] = { 0, 0, 0, 0 };
++		TS_ASSERT_EQUALS(INFO::OK, io::Load(testPath, sig, sizeof(sig)));
++		TS_ASSERT_EQUALS(sig[0], (u8)'P');
++		TS_ASSERT_EQUALS(sig[1], (u8)'K');
++		TS_ASSERT_EQUALS(sig[2], (u8)0x03);
++		TS_ASSERT_EQUALS(sig[3], (u8)0x04);
++
++		// and the archive must be readable again
++		PIArchiveReader reader = CreateArchiveReader_Zip(testPath);
++		TS_ASSERT_DIFFERS(nullptr, reader);
++
++		g_ResultBuffer = "";
++		TS_ASSERT_EQUALS(INFO::OK, reader->ReadEntries(TestArchiveZip::ArchiveEntryCallback, 0));
++
++		TS_ASSERT_EQUALS("hello.txt", g_ResultBuffer);
++	}
++
+ private:
+ 	static void ArchiveEntryCallback(const VfsPath& path, const CFileInfo&, PIArchiveFile,
+ 		uintptr_t /*cbData*/)
+--- a/source/lib/tests/test_byte_order.h
++++ b/source/lib/tests/test_byte_order.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining
+  * a copy of this software and associated documentation files (the
+@@ -98,4 +98,81 @@ public:
+ 		TS_ASSERT_EQUALS(movsx_be64(d2, 4), (i64)0xFFFFFFFFD92CDD8Full);
+ 		TS_ASSERT_EQUALS(movsx_be64(d3, 8), (i64)0x922688F135AC0183ull);
+ 	}
++
++	// The compile-time byte order must agree with the machine we are
++	// running on. This catches architectures that exist in both flavours
++	// (ppc64/ppc64le, arm/armeb, mips/mipsel), where guessing from the
++	// architecture alone gives the wrong answer.
++	void test_detection()
++	{
++		const u32 x = 0x01234567u;
++		u8 LS_byte;
++		memcpy(&LS_byte, &x, 1);
++		// the least significant byte comes first on little-endian machines
++		TS_ASSERT_EQUALS(BYTE_ORDER == LITTLE_ENDIAN, LS_byte == 0x67);
++	}
++
++	void test_swap16_array()
++	{
++		u16 v = 0x0123;
++		swap16_array(&v, 1);
++		u8 bytes[2];
++		memcpy(bytes, &v, 2);
++		// regardless of the machine's byte order, the bytes in memory
++		// must now be in the opposite order
++		TS_ASSERT_EQUALS(bytes[0], 0x23);
++		TS_ASSERT_EQUALS(bytes[1], 0x01);
++
++		// swapping twice must restore the original values
++		u16 a[] = { 0x0123, 0x4567, 0x89AB };
++		swap16_array(a, 3);
++		swap16_array(a, 3);
++		TS_ASSERT_EQUALS(a[0], 0x0123);
++		TS_ASSERT_EQUALS(a[1], 0x4567);
++		TS_ASSERT_EQUALS(a[2], 0x89AB);
++	}
++
++	void test_swap32_array()
++	{
++		u32 v = 0x01234567u;
++		swap32_array(&v, 1);
++		u8 bytes[4];
++		memcpy(bytes, &v, 4);
++		TS_ASSERT_EQUALS(bytes[0], 0x67);
++		TS_ASSERT_EQUALS(bytes[1], 0x45);
++		TS_ASSERT_EQUALS(bytes[2], 0x23);
++		TS_ASSERT_EQUALS(bytes[3], 0x01);
++
++		u32 a[] = { 0x01234567u, 0x89ABCDEFu };
++		swap32_array(a, 2);
++		swap32_array(a, 2);
++		TS_ASSERT_EQUALS(a[0], 0x01234567u);
++		TS_ASSERT_EQUALS(a[1], 0x89ABCDEFu);
++	}
++
++	// extract the byte that is selected by a mask from a 32-bit value
++	static u32 ExtractComponent(u32 value, u32 mask)
++	{
++		u32 shift = 0;
++		while (shift < 32 && ((mask >> shift) & 0xFF) == 0)
++			shift += 8;
++		return (value & mask) >> shift;
++	}
++
++	// The BGRA masks must describe a pixel whose bytes are blue, green,
++	// red, alpha - on little- and big-endian machines alike. Otherwise the
++	// colour channels are mixed up, and (since the alpha channel of 0 A.D.'s
++	// cursor images carries the shape) the cursor becomes invisible.
++	void test_bgra_masks()
++	{
++		const u8 bytes[4] = { 0x11, 0x22, 0x33, 0x44 };  // B, G, R, A
++		u32 value;
++		memcpy(&value, bytes, sizeof(value));
++
++		const BGRAMasks masks = GetBGRAMasks();
++		TS_ASSERT_EQUALS(ExtractComponent(value, masks.b), 0x11);
++		TS_ASSERT_EQUALS(ExtractComponent(value, masks.g), 0x22);
++		TS_ASSERT_EQUALS(ExtractComponent(value, masks.r), 0x33);
++		TS_ASSERT_EQUALS(ExtractComponent(value, masks.a), 0x44);
++	}
+ };
+new file mode 100644
+--- /dev/null
++++ b/source/lib/tex/tests/test_texture_dds.h
+@@ -0,0 +1,105 @@
++/* Copyright (C) 2026 Wildfire Games.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included
++ * in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#include "lib/self_test.h"
++
++#include "lib/byte_order.h"
++#include "lib/tex/tex.h"
++#include "lib/tex/tex_codec.h"
++#include "lib/types.h"
++
++#include <cstring>
++#include <vector>
++
++// Builds a minimal 4x4 uncompressed RGBA DDS file. All the values in a DDS
++// file are stored in little-endian byte order.
++static std::vector<u8> MakeDds(u32 dwCaps)
++{
++	std::vector<u8> data;
++
++	auto append_u32 = [&data](u32 value)
++	{
++		u8 buf[4];
++		write_le32(buf, value);
++		data.insert(data.end(), buf, buf + 4);
++	};
++
++	// magic
++	data.push_back('D');
++	data.push_back('D');
++	data.push_back('S');
++	data.push_back(' ');
++
++	// DDS header
++	append_u32(124);   // dwSize
++	append_u32(0x100F); // dwFlags (CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT)
++	append_u32(4);     // dwHeight
++	append_u32(4);     // dwWidth
++	append_u32(16);    // dwPitchOrLinearSize
++	append_u32(0);     // dwDepth
++	append_u32(0);     // dwMipMapCount
++	for (int i = 0; i < 11; ++i)
++		append_u32(0); // dwReserved1
++	append_u32(32);        // ddpf.dwSize
++	append_u32(0x41);      // ddpf.dwFlags (DDPF_RGB|DDPF_ALPHAPIXELS)
++	append_u32(0);         // ddpf.dwFourCC
++	append_u32(32);        // ddpf.dwRGBBitCount
++	append_u32(0x000000FF); // ddpf.dwRBitMask
++	append_u32(0x0000FF00); // ddpf.dwGBitMask
++	append_u32(0x00FF0000); // ddpf.dwBBitMask
++	append_u32(0xFF000000); // ddpf.dwABitMask
++	append_u32(dwCaps);    // dwCaps
++	append_u32(0);         // dwCaps2
++	append_u32(0);         // dwCaps3
++	append_u32(0);         // dwCaps4
++	append_u32(0);         // dwReserved2
++
++	return data;
++}
++
++class TestTextureDds : public CxxTest::TestSuite
++{
++public:
++	void test_decode()
++	{
++		std::vector<u8> data = MakeDds(0x1000); // DDSCAPS_TEXTURE
++
++		TexCodecDds codec;
++		TS_ASSERT(codec.is_hdr(data.data()));
++
++		Tex t;
++		TS_ASSERT_OK(codec.decode(data.data(), data.size(), &t));
++		TS_ASSERT_EQUALS(t.m_Width, (size_t)4);
++		TS_ASSERT_EQUALS(t.m_Height, (size_t)4);
++		TS_ASSERT_EQUALS(t.m_Bpp, (size_t)32);
++	}
++
++	void test_decode_missing_caps()
++	{
++		// DDSCAPS_TEXTURE is required, so a file without it must be rejected
++		std::vector<u8> data = MakeDds(0);
++
++		TexCodecDds codec;
++		Tex t;
++		TS_ASSERT(codec.decode(data.data(), data.size(), &t) != INFO::OK);
++	}
++};
+--- a/source/lib/tex/tex_dds.cpp
++++ b/source/lib/tex/tex_dds.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining
+  * a copy of this software and associated documentation files (the
+@@ -588,11 +588,12 @@ static Status decode_sd(const DDS_HEADER* sd, size_t& w, size_t& h, size_t& bpp,
+ 
+ 	// check caps
+ 	// .. this is supposed to be set, but don't bail if not (pointless)
+-	if (!(sd->dwCaps & DDSCAPS_TEXTURE))
++	const size_t sd_caps = (size_t)read_le32(&sd->dwCaps);
++	if (!(sd_caps & DDSCAPS_TEXTURE))
+ 		return ERR::CORRUPTED;
+ 	// .. sanity check: warn if mipmap flag not set (don't bail if not
+ 	// because we've already made the decision).
+-	const bool mipmap_cap = (sd->dwCaps & DDSCAPS_MIPMAP) != 0;
++	const bool mipmap_cap = (sd_caps & DDSCAPS_MIPMAP) != 0;
+ 	const bool mipmap_flag = (flags & TEX_MIPMAPS) != 0;
+ 	if (mipmap_cap != mipmap_flag)
+ 		return ERR::CORRUPTED;
+--- a/source/maths/MD5.cpp
++++ b/source/maths/MD5.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2010 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -23,6 +23,8 @@
+ 
+ #include "MD5.h"
+ 
++#include "lib/byte_order.h"
++
+ MD5::MD5()
+ {
+ 	InitState();
+@@ -51,12 +53,12 @@ void MD5::UpdateRest(const u8* data, size_t len)
+ 	len -= n;
+ 
+ 	// Flush the (now full) buffer
+-	Transform((const u32*)m_Buf); // assumes little-endian
++	Transform(m_Buf);
+ 
+ 	// Process whole chunks of the input
+ 	while (len >= CHUNK_SIZE)
+ 	{
+-		Transform((const u32*)data); // assumes little-endian; ignores alignment
++		Transform(data);
+ 		data += CHUNK_SIZE;
+ 		len -= CHUNK_SIZE;
+ 	}
+@@ -82,11 +84,14 @@ void MD5::Final(u8* digest)
+ 		Update(&zero, 1);
+ 	}
+ 
+-	// Append the length (assumes little-endian)
+-	Update((const u8*)&len, 8);
++	// Append the length (little-endian, as required by the MD5 specification)
++	u8 lenBytes[8];
++	write_le64(lenBytes, len);
++	Update(lenBytes, 8);
+ 
+-	// Return the digest (assumes little-endian)
+-	memcpy(digest, m_Digest, DIGESTSIZE);
++	// Return the digest (little-endian, as required by the MD5 specification)
++	for (size_t i = 0; i < 4; ++i)
++		write_le32(digest + 4 * i, m_Digest[i]);
+ 
+ 	// Reset
+ 	InitState();
+@@ -96,7 +101,7 @@ void MD5::Final(u8* digest)
+ #define rotlFixed(x, y) (((x) << (y)) | ((x) >> (32 - (y))))
+ // TODO: Crypto++ has an overload using _lrotl on MSVC - is that worthwhile?
+ 
+-void MD5::Transform(const u32* in)
++void MD5::Transform(const u8* in)
+ {
+ #define F1(x, y, z) (z ^ (x & (y ^ z)))
+ #define F2(x, y, z) F1(z, x, y)
+@@ -106,6 +111,12 @@ void MD5::Transform(const u32* in)
+ #define MD5STEP(f, w, x, y, z, data, s) \
+ 	t = w + f(x, y, z) + data; w = rotlFixed(t, s) + x
+ 
++	// The MD5 specification defines the message words as little-endian, so
++	// convert them to the machine's native byte order before using them.
++	u32 words[16];
++	for (size_t i = 0; i < 16; ++i)
++		words[i] = read_le32(in + 4 * i);
++
+ 	u32* digest = m_Digest;
+ 
+ 	u32 a, b, c, d;
+@@ -116,73 +127,73 @@ void MD5::Transform(const u32* in)
+ 	c = digest[2];
+ 	d = digest[3];
+ 
+-	MD5STEP(F1, a, b, c, d, in[0] + 0xd76aa478, 7);
+-	MD5STEP(F1, d, a, b, c, in[1] + 0xe8c7b756, 12);
+-	MD5STEP(F1, c, d, a, b, in[2] + 0x242070db, 17);
+-	MD5STEP(F1, b, c, d, a, in[3] + 0xc1bdceee, 22);
+-	MD5STEP(F1, a, b, c, d, in[4] + 0xf57c0faf, 7);
+-	MD5STEP(F1, d, a, b, c, in[5] + 0x4787c62a, 12);
+-	MD5STEP(F1, c, d, a, b, in[6] + 0xa8304613, 17);
+-	MD5STEP(F1, b, c, d, a, in[7] + 0xfd469501, 22);
+-	MD5STEP(F1, a, b, c, d, in[8] + 0x698098d8, 7);
+-	MD5STEP(F1, d, a, b, c, in[9] + 0x8b44f7af, 12);
+-	MD5STEP(F1, c, d, a, b, in[10] + 0xffff5bb1, 17);
+-	MD5STEP(F1, b, c, d, a, in[11] + 0x895cd7be, 22);
+-	MD5STEP(F1, a, b, c, d, in[12] + 0x6b901122, 7);
+-	MD5STEP(F1, d, a, b, c, in[13] + 0xfd987193, 12);
+-	MD5STEP(F1, c, d, a, b, in[14] + 0xa679438e, 17);
+-	MD5STEP(F1, b, c, d, a, in[15] + 0x49b40821, 22);
+-
+-	MD5STEP(F2, a, b, c, d, in[1] + 0xf61e2562, 5);
+-	MD5STEP(F2, d, a, b, c, in[6] + 0xc040b340, 9);
+-	MD5STEP(F2, c, d, a, b, in[11] + 0x265e5a51, 14);
+-	MD5STEP(F2, b, c, d, a, in[0] + 0xe9b6c7aa, 20);
+-	MD5STEP(F2, a, b, c, d, in[5] + 0xd62f105d, 5);
+-	MD5STEP(F2, d, a, b, c, in[10] + 0x02441453, 9);
+-	MD5STEP(F2, c, d, a, b, in[15] + 0xd8a1e681, 14);
+-	MD5STEP(F2, b, c, d, a, in[4] + 0xe7d3fbc8, 20);
+-	MD5STEP(F2, a, b, c, d, in[9] + 0x21e1cde6, 5);
+-	MD5STEP(F2, d, a, b, c, in[14] + 0xc33707d6, 9);
+-	MD5STEP(F2, c, d, a, b, in[3] + 0xf4d50d87, 14);
+-	MD5STEP(F2, b, c, d, a, in[8] + 0x455a14ed, 20);
+-	MD5STEP(F2, a, b, c, d, in[13] + 0xa9e3e905, 5);
+-	MD5STEP(F2, d, a, b, c, in[2] + 0xfcefa3f8, 9);
+-	MD5STEP(F2, c, d, a, b, in[7] + 0x676f02d9, 14);
+-	MD5STEP(F2, b, c, d, a, in[12] + 0x8d2a4c8a, 20);
+-
+-	MD5STEP(F3, a, b, c, d, in[5] + 0xfffa3942, 4);
+-	MD5STEP(F3, d, a, b, c, in[8] + 0x8771f681, 11);
+-	MD5STEP(F3, c, d, a, b, in[11] + 0x6d9d6122, 16);
+-	MD5STEP(F3, b, c, d, a, in[14] + 0xfde5380c, 23);
+-	MD5STEP(F3, a, b, c, d, in[1] + 0xa4beea44, 4);
+-	MD5STEP(F3, d, a, b, c, in[4] + 0x4bdecfa9, 11);
+-	MD5STEP(F3, c, d, a, b, in[7] + 0xf6bb4b60, 16);
+-	MD5STEP(F3, b, c, d, a, in[10] + 0xbebfbc70, 23);
+-	MD5STEP(F3, a, b, c, d, in[13] + 0x289b7ec6, 4);
+-	MD5STEP(F3, d, a, b, c, in[0] + 0xeaa127fa, 11);
+-	MD5STEP(F3, c, d, a, b, in[3] + 0xd4ef3085, 16);
+-	MD5STEP(F3, b, c, d, a, in[6] + 0x04881d05, 23);
+-	MD5STEP(F3, a, b, c, d, in[9] + 0xd9d4d039, 4);
+-	MD5STEP(F3, d, a, b, c, in[12] + 0xe6db99e5, 11);
+-	MD5STEP(F3, c, d, a, b, in[15] + 0x1fa27cf8, 16);
+-	MD5STEP(F3, b, c, d, a, in[2] + 0xc4ac5665, 23);
+-
+-	MD5STEP(F4, a, b, c, d, in[0] + 0xf4292244, 6);
+-	MD5STEP(F4, d, a, b, c, in[7] + 0x432aff97, 10);
+-	MD5STEP(F4, c, d, a, b, in[14] + 0xab9423a7, 15);
+-	MD5STEP(F4, b, c, d, a, in[5] + 0xfc93a039, 21);
+-	MD5STEP(F4, a, b, c, d, in[12] + 0x655b59c3, 6);
+-	MD5STEP(F4, d, a, b, c, in[3] + 0x8f0ccc92, 10);
+-	MD5STEP(F4, c, d, a, b, in[10] + 0xffeff47d, 15);
+-	MD5STEP(F4, b, c, d, a, in[1] + 0x85845dd1, 21);
+-	MD5STEP(F4, a, b, c, d, in[8] + 0x6fa87e4f, 6);
+-	MD5STEP(F4, d, a, b, c, in[15] + 0xfe2ce6e0, 10);
+-	MD5STEP(F4, c, d, a, b, in[6] + 0xa3014314, 15);
+-	MD5STEP(F4, b, c, d, a, in[13] + 0x4e0811a1, 21);
+-	MD5STEP(F4, a, b, c, d, in[4] + 0xf7537e82, 6);
+-	MD5STEP(F4, d, a, b, c, in[11] + 0xbd3af235, 10);
+-	MD5STEP(F4, c, d, a, b, in[2] + 0x2ad7d2bb, 15);
+-	MD5STEP(F4, b, c, d, a, in[9] + 0xeb86d391, 21);
++	MD5STEP(F1, a, b, c, d, words[0] + 0xd76aa478, 7);
++	MD5STEP(F1, d, a, b, c, words[1] + 0xe8c7b756, 12);
++	MD5STEP(F1, c, d, a, b, words[2] + 0x242070db, 17);
++	MD5STEP(F1, b, c, d, a, words[3] + 0xc1bdceee, 22);
++	MD5STEP(F1, a, b, c, d, words[4] + 0xf57c0faf, 7);
++	MD5STEP(F1, d, a, b, c, words[5] + 0x4787c62a, 12);
++	MD5STEP(F1, c, d, a, b, words[6] + 0xa8304613, 17);
++	MD5STEP(F1, b, c, d, a, words[7] + 0xfd469501, 22);
++	MD5STEP(F1, a, b, c, d, words[8] + 0x698098d8, 7);
++	MD5STEP(F1, d, a, b, c, words[9] + 0x8b44f7af, 12);
++	MD5STEP(F1, c, d, a, b, words[10] + 0xffff5bb1, 17);
++	MD5STEP(F1, b, c, d, a, words[11] + 0x895cd7be, 22);
++	MD5STEP(F1, a, b, c, d, words[12] + 0x6b901122, 7);
++	MD5STEP(F1, d, a, b, c, words[13] + 0xfd987193, 12);
++	MD5STEP(F1, c, d, a, b, words[14] + 0xa679438e, 17);
++	MD5STEP(F1, b, c, d, a, words[15] + 0x49b40821, 22);
++
++	MD5STEP(F2, a, b, c, d, words[1] + 0xf61e2562, 5);
++	MD5STEP(F2, d, a, b, c, words[6] + 0xc040b340, 9);
++	MD5STEP(F2, c, d, a, b, words[11] + 0x265e5a51, 14);
++	MD5STEP(F2, b, c, d, a, words[0] + 0xe9b6c7aa, 20);
++	MD5STEP(F2, a, b, c, d, words[5] + 0xd62f105d, 5);
++	MD5STEP(F2, d, a, b, c, words[10] + 0x02441453, 9);
++	MD5STEP(F2, c, d, a, b, words[15] + 0xd8a1e681, 14);
++	MD5STEP(F2, b, c, d, a, words[4] + 0xe7d3fbc8, 20);
++	MD5STEP(F2, a, b, c, d, words[9] + 0x21e1cde6, 5);
++	MD5STEP(F2, d, a, b, c, words[14] + 0xc33707d6, 9);
++	MD5STEP(F2, c, d, a, b, words[3] + 0xf4d50d87, 14);
++	MD5STEP(F2, b, c, d, a, words[8] + 0x455a14ed, 20);
++	MD5STEP(F2, a, b, c, d, words[13] + 0xa9e3e905, 5);
++	MD5STEP(F2, d, a, b, c, words[2] + 0xfcefa3f8, 9);
++	MD5STEP(F2, c, d, a, b, words[7] + 0x676f02d9, 14);
++	MD5STEP(F2, b, c, d, a, words[12] + 0x8d2a4c8a, 20);
++
++	MD5STEP(F3, a, b, c, d, words[5] + 0xfffa3942, 4);
++	MD5STEP(F3, d, a, b, c, words[8] + 0x8771f681, 11);
++	MD5STEP(F3, c, d, a, b, words[11] + 0x6d9d6122, 16);
++	MD5STEP(F3, b, c, d, a, words[14] + 0xfde5380c, 23);
++	MD5STEP(F3, a, b, c, d, words[1] + 0xa4beea44, 4);
++	MD5STEP(F3, d, a, b, c, words[4] + 0x4bdecfa9, 11);
++	MD5STEP(F3, c, d, a, b, words[7] + 0xf6bb4b60, 16);
++	MD5STEP(F3, b, c, d, a, words[10] + 0xbebfbc70, 23);
++	MD5STEP(F3, a, b, c, d, words[13] + 0x289b7ec6, 4);
++	MD5STEP(F3, d, a, b, c, words[0] + 0xeaa127fa, 11);
++	MD5STEP(F3, c, d, a, b, words[3] + 0xd4ef3085, 16);
++	MD5STEP(F3, b, c, d, a, words[6] + 0x04881d05, 23);
++	MD5STEP(F3, a, b, c, d, words[9] + 0xd9d4d039, 4);
++	MD5STEP(F3, d, a, b, c, words[12] + 0xe6db99e5, 11);
++	MD5STEP(F3, c, d, a, b, words[15] + 0x1fa27cf8, 16);
++	MD5STEP(F3, b, c, d, a, words[2] + 0xc4ac5665, 23);
++
++	MD5STEP(F4, a, b, c, d, words[0] + 0xf4292244, 6);
++	MD5STEP(F4, d, a, b, c, words[7] + 0x432aff97, 10);
++	MD5STEP(F4, c, d, a, b, words[14] + 0xab9423a7, 15);
++	MD5STEP(F4, b, c, d, a, words[5] + 0xfc93a039, 21);
++	MD5STEP(F4, a, b, c, d, words[12] + 0x655b59c3, 6);
++	MD5STEP(F4, d, a, b, c, words[3] + 0x8f0ccc92, 10);
++	MD5STEP(F4, c, d, a, b, words[10] + 0xffeff47d, 15);
++	MD5STEP(F4, b, c, d, a, words[1] + 0x85845dd1, 21);
++	MD5STEP(F4, a, b, c, d, words[8] + 0x6fa87e4f, 6);
++	MD5STEP(F4, d, a, b, c, words[15] + 0xfe2ce6e0, 10);
++	MD5STEP(F4, c, d, a, b, words[6] + 0xa3014314, 15);
++	MD5STEP(F4, b, c, d, a, words[13] + 0x4e0811a1, 21);
++	MD5STEP(F4, a, b, c, d, words[4] + 0xf7537e82, 6);
++	MD5STEP(F4, d, a, b, c, words[11] + 0xbd3af235, 10);
++	MD5STEP(F4, c, d, a, b, words[2] + 0x2ad7d2bb, 15);
++	MD5STEP(F4, b, c, d, a, words[9] + 0xeb86d391, 21);
+ 
+ 	digest[0] += a;
+ 	digest[1] += b;
+--- a/source/maths/MD5.h
++++ b/source/maths/MD5.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -65,7 +65,7 @@ public:
+ private:
+ 	void InitState();
+ 	void UpdateRest(const u8* data, size_t len);
+-	void Transform(const u32* in);
++	void Transform(const u8* in);
+ 	u32 m_Digest[4]; // internal state
+ 	u8 m_Buf[64]; // buffered input bytes
+ 	size_t m_BufLen; // bytes in m_Buf that are valid
+--- a/source/ps/FileIo.cpp
++++ b/source/ps/FileIo.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -35,6 +35,7 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <string>
++#include <vector>
+ 
+ #pragma pack(push, 1)
+ 
+@@ -90,6 +91,28 @@ void CFilePacker::PackRaw(const void* rawData, size_t rawSize)
+ 	m_writeBuffer.Append(rawData, rawSize);
+ }
+ 
++void CFilePacker::PackRawFloats(const float* data, size_t numFloats)
++{
++	// convert to the file's little-endian byte order in a temporary copy
++	std::vector<float> tmp(data, data + numFloats);
++	swap32_array(tmp.data(), numFloats);
++	PackRaw(tmp.data(), tmp.size()*sizeof(float));
++}
++
++void CFilePacker::PackRawU16(const u16* data, size_t numU16)
++{
++	std::vector<u16> tmp(data, data + numU16);
++	swap16_array(tmp.data(), numU16);
++	PackRaw(tmp.data(), tmp.size()*sizeof(u16));
++}
++
++void CFilePacker::PackRawU32(const u32* data, size_t numU32)
++{
++	std::vector<u32> tmp(data, data + numU32);
++	swap32_array(tmp.data(), numU32);
++	PackRaw(tmp.data(), tmp.size()*sizeof(u32));
++}
++
+ void CFilePacker::PackSize(size_t value)
+ {
+ 	const u32 value_le32 = to_le32(u32_from_larger(value));
+@@ -169,6 +192,27 @@ void CFileUnpacker::UnpackRaw(void* rawData, size_t rawDataSize)
+ }
+ 
+ 
++void CFileUnpacker::UnpackRawFloats(float* data, size_t numFloats)
++{
++	UnpackRaw(data, numFloats*sizeof(float));
++	swap32_array(data, numFloats);
++}
++
++
++void CFileUnpacker::UnpackRawU16(u16* data, size_t numU16)
++{
++	UnpackRaw(data, numU16*sizeof(u16));
++	swap16_array(data, numU16);
++}
++
++
++void CFileUnpacker::UnpackRawU32(u32* data, size_t numU32)
++{
++	UnpackRaw(data, numU32*sizeof(u32));
++	swap32_array(data, numU32);
++}
++
++
+ size_t CFileUnpacker::UnpackSize()
+ {
+ 	u32 value_le32;
+--- a/source/ps/FileIo.h
++++ b/source/ps/FileIo.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -25,7 +25,8 @@
+ // all > 8-bit integers are stored in little-endian format
+ // (hence the _le suffix). however, the caller is responsible for
+ // swapping their raw data before passing it to PackRaw. a convenience
+-// routine is provided for the common case of storing size_t.
++// routine is provided for the common case of storing size_t, and for
++// arrays of 16-bit integers and 32-bit floats.
+ 
+ #ifndef INCLUDED_FILEPACKER
+ #define INCLUDED_FILEPACKER
+@@ -78,6 +79,24 @@ public:
+ 	 **/
+ 	void PackRaw(const void* rawData, size_t rawDataSize);
+ 
++	/**
++	 * pack an array of 32-bit floats, converting them from the native
++	 * byte order to the file's little-endian byte order.
++	 **/
++	void PackRawFloats(const float* data, size_t numFloats);
++
++	/**
++	 * pack an array of 16-bit unsigned integers, converting them from the
++	 * native byte order to the file's little-endian byte order.
++	 **/
++	void PackRawU16(const u16* data, size_t numU16);
++
++	/**
++	 * pack an array of 32-bit unsigned integers, converting them from the
++	 * native byte order to the file's little-endian byte order.
++	 **/
++	void PackRawU32(const u32* data, size_t numU32);
++
+ 	/**
+ 	 * convenience: convert a number (almost always a size type) to
+ 	 * little-endian u32 and pack that.
+@@ -129,6 +148,24 @@ public:
+ 	 **/
+ 	void UnpackRaw(void* rawData, size_t rawDataSize);
+ 
++	/**
++	 * unpack an array of 32-bit floats, converting them from the file's
++	 * little-endian byte order to the native byte order.
++	 **/
++	void UnpackRawFloats(float* data, size_t numFloats);
++
++	/**
++	 * unpack an array of 16-bit unsigned integers, converting them from
++	 * the file's little-endian byte order to the native byte order.
++	 **/
++	void UnpackRawU16(u16* data, size_t numU16);
++
++	/**
++	 * unpack an array of 32-bit unsigned integers, converting them from
++	 * the file's little-endian byte order to the native byte order.
++	 **/
++	void UnpackRawU32(u32* data, size_t numU32);
++
+ 	/**
+ 	 * use UnpackRaw to retrieve 32-bits; returns their value as size_t
+ 	 * after converting from little endian to native byte order.
+--- a/source/ps/GameSetup/HWDetect.cpp
++++ b/source/ps/GameSetup/HWDetect.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -23,7 +23,9 @@
+ #include "lib/debug.h"
+ #include "lib/external_libraries/curl.h"
+ #include "lib/external_libraries/enet.h"
++#if CONFIG2_LOBBY
+ #include "lib/external_libraries/gloox.h"
++#endif
+ #include "lib/external_libraries/png.h"
+ #include "lib/external_libraries/libsdl.h"
+ #include "lib/path.h"
+@@ -209,7 +211,9 @@ void ReportLibraries(const ScriptRequest& rq, JS::HandleValue settings)
+ 	appendLibrary(LibraryReporter{rq, "boost"}.Add("version", BOOST_VERSION).MakeReport());
+ 	appendLibrary(LibraryReporter{rq, "enet"}.Add("version", std::to_string(ENET_VERSION)).MakeReport());
+ 	appendLibrary(LibraryReporter{rq, "fmt"}.Add("version", FMT_VERSION).MakeReport());
++#if CONFIG2_LOBBY
+ 	appendLibrary(LibraryReporter{rq, "gloox"}.Add("version", gloox_version()).MakeReport());
++#endif
+ 	appendLibrary(LibraryReporter{rq, "libicu"}.Add("version", U_ICU_VERSION).MakeReport());
+ 	appendLibrary(LibraryReporter{rq, "libcurl"}.Add("version", std::string(curl_version())).MakeReport());
+ #if CONFIG2_AUDIO
+--- a/source/ps/VideoMode.cpp
++++ b/source/ps/VideoMode.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -24,6 +24,7 @@
+ #include "graphics/ShaderDefines.h"
+ #include "graphics/ShaderProgram.h"
+ #include "gui/GUIManager.h"
++#include "lib/byte_order.h"
+ #include "lib/config2.h"
+ #include "lib/debug.h"
+ #include "lib/file/vfs/vfs.h"
+@@ -244,10 +245,13 @@ void CVideoMode::CCursor::SetCursor(const CStrW& name)
+ 		return;
+ 	}
+ 
++	// The image is in BGRA byte order, which the masks have to describe.
++	const BGRAMasks masks = GetBGRAMasks();
++
+ 	m_CursorSurface = SDL_CreateRGBSurfaceFrom(imageBGRA,
+ 		static_cast<int>(t.m_Width), static_cast<int>(t.m_Height), 32,
+ 		static_cast<int>(t.m_Width * 4),
+-		0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
++		masks.r, masks.g, masks.b, masks.a);
+ 	if (!m_CursorSurface)
+ 	{
+ 		LOGERROR("Can't create surface for cursor: %s", SDL_GetError());
+@@ -259,7 +263,7 @@ void CVideoMode::CCursor::SetCursor(const CStrW& name)
+ 		SDL_Surface* scaledSurface = SDL_CreateRGBSurface(0,
+ 			m_CursorSurface->w * scale,
+ 			m_CursorSurface->h * scale, 32,
+-			0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
++			masks.r, masks.g, masks.b, masks.a);
+ 		if (!scaledSurface)
+ 		{
+ 			LOGERROR("Can't create scaled surface forcursor: %s", SDL_GetError());
+@@ -927,9 +931,12 @@ void CVideoMode::SetWindowIcon()
+ 	if (!bgra_img)
+ 		return;
+ 
++	// The image is in BGRA byte order, which the masks have to describe.
++	const BGRAMasks masks = GetBGRAMasks();
++
+ 	SDL_Surface *iconSurface = SDL_CreateRGBSurfaceFrom(bgra_img,
+ 		iconTexture.m_Width, iconTexture.m_Height, 32, iconTexture.m_Width * 4,
+-		0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
++		masks.r, masks.g, masks.b, masks.a);
+ 	if (!iconSurface)
+ 		return;
+ 
+--- a/source/ps/XMB/XMBData.cpp
++++ b/source/ps/XMB/XMBData.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -19,6 +19,7 @@
+ 
+ #include "XMBData.h"
+ 
++#include "lib/byte_order.h"
+ #include "lib/debug.h"
+ #include "lib/posix/posix.h"
+ #include "lib/secure_crt.h"
+@@ -28,11 +29,14 @@
+ #include <cstring>
+ #include <memory>
+ 
++// All 32-bit values in the XMB format are stored in little-endian byte order.
+ template<typename T>
+ static inline T read(const void* ptr)
+ {
++	static_assert(sizeof(T) == 4, "XMB only stores 32-bit values");
++	const u32 raw = read_le32(ptr);
+ 	T ret;
+-	memcpy(&ret, ptr, sizeof(T));
++	memcpy(&ret, &raw, sizeof(T));
+ 	return ret;
+ }
+ 
+--- a/source/ps/XMB/XMBStorage.cpp
++++ b/source/ps/XMB/XMBStorage.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -19,6 +19,7 @@
+ 
+ #include "XMBStorage.h"
+ 
++#include "lib/byte_order.h"
+ #include "lib/debug.h"
+ #include "lib/file/io/write_buffer.h"
+ #include "lib/file/vfs/vfs.h"
+@@ -50,6 +51,19 @@ const u32 XMBStorage::XMBVersion = 4;
+ 
+ namespace
+ {
++// All 32-bit values in the XMB format are stored in little-endian byte order.
++void AppendU32(WriteBuffer& writeBuffer, u32 value)
++{
++	const u32 value_le32 = to_le32(value);
++	writeBuffer.Append(&value_le32, 4);
++}
++
++void OverwriteU32(WriteBuffer& writeBuffer, u32 value, size_t pos)
++{
++	const u32 value_le32 = to_le32(value);
++	writeBuffer.Overwrite(&value_le32, 4, pos);
++}
++
+ class XMBStorageWriter
+ {
+ public:
+@@ -96,8 +110,8 @@ void WriteStringAndLineNumber(WriteBuffer& writeBuffer, const std::string& text,
+ 	{
+ 		// Write length and line number and null-terminated text
+ 		u32 nodeLen = u32(4 + text.length() + 1);
+-		writeBuffer.Append(&nodeLen, 4);
+-		writeBuffer.Append(&lineNumber, 4);
++		AppendU32(writeBuffer, nodeLen);
++		AppendU32(writeBuffer, (u32)lineNumber);
+ 		writeBuffer.Append((void*)text.c_str(), nodeLen-4);
+ 	}
+ }
+@@ -108,7 +122,7 @@ bool XMBStorageWriter::Load(WriteBuffer& writeBuffer, Args&&... args)
+ 	// Header
+ 	writeBuffer.Append(XMBStorage::UnfinishedHeaderMagicStr, 4);
+ 	// Version
+-	writeBuffer.Append(&XMBStorage::XMBVersion, 4);
++	AppendU32(writeBuffer, XMBStorage::XMBVersion);
+ 
+ 	// Filled in below.
+ 	size_t elementPtr = writeBuffer.Size();
+@@ -121,15 +135,15 @@ bool XMBStorageWriter::Load(WriteBuffer& writeBuffer, Args&&... args)
+ 		return false;
+ 
+ 	u32 data = writeBuffer.Size();
+-	writeBuffer.Overwrite(&data, 4, elementPtr);
++	OverwriteU32(writeBuffer, data, elementPtr);
+ 	data = m_ElementIDs.size();
+-	writeBuffer.Overwrite(&data, 4, elementPtr + 4);
++	OverwriteU32(writeBuffer, data, elementPtr + 4);
+ 	OutputNames(writeBuffer, m_ElementIDs);
+ 
+ 	data = writeBuffer.Size();
+-	writeBuffer.Overwrite(&data, 4, attributePtr);
++	OverwriteU32(writeBuffer, data, attributePtr);
+ 	data = m_AttributeIDs.size();
+-	writeBuffer.Overwrite(&data, 4, attributePtr + 4);
++	OverwriteU32(writeBuffer, data, attributePtr + 4);
+ 	OutputNames(writeBuffer, m_AttributeIDs);
+ 
+ 	// File is now valid, so insert correct magic string.
+@@ -147,7 +161,7 @@ void XMBStorageWriter::OutputNames(WriteBuffer& writeBuffer, const std::unordere
+ 	for (const std::pair<std::string, int>& n : orderedElements)
+ 	{
+ 		u32 textLen = (u32)n.first.length() + 1;
+-		writeBuffer.Append(&textLen, 4);
++		AppendU32(writeBuffer, textLen);
+ 		writeBuffer.Append((void*)n.first.c_str(), textLen);
+ 	}
+ }
+@@ -178,13 +192,13 @@ bool XMBStorageWriter::OutputElements<JSNodeData&, const u32&, JS::HandleValue&&
+ 	// Filled in later with the length of the element
+ 	writeBuffer.Append("????", 4);
+ 
+-	writeBuffer.Append(&nodeName, 4);
++	AppendU32(writeBuffer, nodeName);
+ 
+ 	u32 attrCount = static_cast<u32>(data.m_Attributes.size());
+-	writeBuffer.Append(&attrCount, 4);
++	AppendU32(writeBuffer, attrCount);
+ 
+ 	u32 childCount = data.m_Children.size();
+-	writeBuffer.Append(&childCount, 4);
++	AppendU32(writeBuffer, childCount);
+ 
+ 	// Filled in later with the offset to the list of child elements
+ 	size_t posChildrenOffset = writeBuffer.Size();
+@@ -195,15 +209,15 @@ bool XMBStorageWriter::OutputElements<JSNodeData&, const u32&, JS::HandleValue&&
+ 	// Output attributes
+ 	for (const std::pair<const u32, std::string> attr : data.m_Attributes)
+ 	{
+-		writeBuffer.Append(&attr.first, 4);
++		AppendU32(writeBuffer, attr.first);
+ 		u32 attrLen = u32(attr.second.size())+1;
+-		writeBuffer.Append(&attrLen, 4);
++		AppendU32(writeBuffer, attrLen);
+ 		writeBuffer.Append((void*)attr.second.c_str(), attrLen);
+ 	}
+ 
+ 	// Go back and fill in the child-element offset
+ 	u32 childrenOffset = (u32)(writeBuffer.Size() - (posChildrenOffset+4));
+-	writeBuffer.Overwrite(&childrenOffset, 4, posChildrenOffset);
++	OverwriteU32(writeBuffer, childrenOffset, posChildrenOffset);
+ 
+ 	// Output all child elements, making a copy since data will be overwritten.
+ 	std::vector<std::pair<u32, JS::Heap<JS::Value>>> children = data.m_Children;
+@@ -216,7 +230,7 @@ bool XMBStorageWriter::OutputElements<JSNodeData&, const u32&, JS::HandleValue&&
+ 
+ 	// Go back and fill in the length
+ 	u32 length = (u32)(writeBuffer.Size() - posLength);
+-	writeBuffer.Overwrite(&length, 4, posLength);
++	OverwriteU32(writeBuffer, length, posLength);
+ 
+ 	return true;
+ }
+@@ -354,18 +368,18 @@ bool XMBStorageWriter::OutputElements<xmlNodePtr&&>(WriteBuffer& writeBuffer, xm
+ 	writeBuffer.Append("????", 4);
+ 
+ 	u32 name = GetElementName((const char*)node->name);
+-	writeBuffer.Append(&name, 4);
++	AppendU32(writeBuffer, name);
+ 
+ 	u32 attrCount = 0;
+ 	for (xmlAttrPtr attr = node->properties; attr; attr = attr->next)
+ 		++attrCount;
+-	writeBuffer.Append(&attrCount, 4);
++	AppendU32(writeBuffer, attrCount);
+ 
+ 	u32 childCount = 0;
+ 	for (xmlNodePtr child = node->children; child; child = child->next)
+ 		if (child->type == XML_ELEMENT_NODE)
+ 			++childCount;
+-	writeBuffer.Append(&childCount, 4);
++	AppendU32(writeBuffer, childCount);
+ 
+ 	// Filled in later with the offset to the list of child elements
+ 	size_t posChildrenOffset = writeBuffer.Size();
+@@ -418,18 +432,18 @@ bool XMBStorageWriter::OutputElements<xmlNodePtr&&>(WriteBuffer& writeBuffer, xm
+ 	for (xmlAttrPtr attr = node->properties; attr; attr = attr->next)
+ 	{
+ 		u32 attrName = GetAttributeName((const char*)attr->name);
+-		writeBuffer.Append(&attrName, 4);
++		AppendU32(writeBuffer, attrName);
+ 
+ 		xmlChar* value = xmlNodeGetContent(attr->children);
+ 		u32 attrLen = u32(xmlStrlen(value)+1);
+-		writeBuffer.Append(&attrLen, 4);
++		AppendU32(writeBuffer, attrLen);
+ 		writeBuffer.Append((void*)value, attrLen);
+ 		xmlFree(value);
+ 	}
+ 
+ 	// Go back and fill in the child-element offset
+ 	u32 childrenOffset = (u32)(writeBuffer.Size() - (posChildrenOffset+4));
+-	writeBuffer.Overwrite(&childrenOffset, 4, posChildrenOffset);
++	OverwriteU32(writeBuffer, childrenOffset, posChildrenOffset);
+ 
+ 	// Output all child elements
+ 	for (xmlNodePtr child = node->children; child; child = child->next)
+@@ -438,7 +452,7 @@ bool XMBStorageWriter::OutputElements<xmlNodePtr&&>(WriteBuffer& writeBuffer, xm
+ 
+ 	// Go back and fill in the length
+ 	u32 length = (u32)(writeBuffer.Size() - posLength);
+-	writeBuffer.Overwrite(&length, 4, posLength);
++	OverwriteU32(writeBuffer, length, posLength);
+ 
+ 	return true;
+ }
+--- a/source/ps/XMB/tests/test_XMBData.h
++++ b/source/ps/XMB/tests/test_XMBData.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -203,4 +203,24 @@ public:
+ 		TS_ASSERT_EQUALS(text[2], 0x0088);
+ 		TS_ASSERT_EQUALS(text[3], 0x00B4);
+ 	}
++
++	// The XMB format stores all its numbers in little-endian byte order,
++	// so that the files can be read on any machine.
++	void test_little_endian()
++	{
++		CXeromyces xmb = parseXML("<test><foo/></test>");
++
++		const u8* data = xmb.m_Data.m_Buffer.get();
++		TS_ASSERT(data);
++
++		// the header consists of the magic string and the version number
++		TS_ASSERT_EQUALS(data[0], (u8)'X');
++		TS_ASSERT_EQUALS(data[1], (u8)'M');
++		TS_ASSERT_EQUALS(data[2], (u8)'B');
++		TS_ASSERT_EQUALS(data[3], (u8)'0');
++		TS_ASSERT_EQUALS(data[4], (u8)XMBStorage::XMBVersion);
++		TS_ASSERT_EQUALS(data[5], (u8)0);
++		TS_ASSERT_EQUALS(data[6], (u8)0);
++		TS_ASSERT_EQUALS(data[7], (u8)0);
++	}
+ };
+new file mode 100644
+--- /dev/null
++++ b/source/ps/tests/test_FileIo.h
+@@ -0,0 +1,145 @@
++/* Copyright (C) 2026 Wildfire Games.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included
++ * in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#include "lib/self_test.h"
++
++#include "lib/file/file_system.h"
++#include "lib/file/io/io.h"
++#include "lib/file/vfs/vfs.h"
++#include "lib/os_path.h"
++#include "lib/status.h"
++#include "lib/types.h"
++#include "ps/FileIo.h"
++#include "ps/Filesystem.h"
++
++#include <cstdint>
++#include <vector>
++
++// The files written by CFilePacker store all their numbers in
++// little-endian byte order, so that they can be read on any machine.
++
++class TestFileIo : public CxxTest::TestSuite
++{
++	OsPath m_TestDir;
++
++public:
++	void setUp()
++	{
++		g_VFS = CreateVfs();
++
++		m_TestDir = DataDir() / "mods" / "_test.fileio" / "";
++		TS_ASSERT_EQUALS(INFO::OK, CreateDirectories(m_TestDir, 0700, false));
++		TS_ASSERT_OK(g_VFS->Mount(L"", m_TestDir));
++	}
++
++	void tearDown()
++	{
++		g_VFS.reset();
++
++		DeleteDirectory(m_TestDir);
++	}
++
++	void test_pack_raw_is_little_endian()
++	{
++		const float floats[] = { 1.0f, -2.5f };
++		const u16 shorts[] = { 0x1234, 0xabcd };
++		const u32 ints[] = { 0x12345678 };
++
++		CFilePacker packer(1, "TEST");
++		packer.PackRawFloats(floats, 2);
++		packer.PackRawU16(shorts, 2);
++		packer.PackRawU32(ints, 1);
++		packer.Write(VfsPath("packed.bin"));
++
++		std::vector<u8> data(28);
++		TS_ASSERT_EQUALS(INFO::OK, io::Load(m_TestDir / "packed.bin", data.data(), data.size()));
++
++		const u8 expected[] = {
++			'T', 'E', 'S', 'T',                // magic
++			1, 0, 0, 0,                       // version
++			16, 0, 0, 0,                      // payload size
++			0x00, 0x00, 0x80, 0x3f,           // 1.0f
++			0x00, 0x00, 0x20, 0xc0,           // -2.5f
++			0x34, 0x12,                       // 0x1234
++			0xcd, 0xab,                       // 0xabcd
++			0x78, 0x56, 0x34, 0x12,           // 0x12345678
++		};
++		TS_ASSERT_SAME_DATA(data.data(), expected, sizeof(expected));
++	}
++
++	void test_unpack_raw_is_little_endian()
++	{
++		// a file with little-endian contents, as it would be written
++		// by another machine
++		const u8 contents[] = {
++			'T', 'E', 'S', 'T',                // magic
++			1, 0, 0, 0,                       // version
++			16, 0, 0, 0,                      // payload size
++			0x00, 0x00, 0x80, 0x3f,           // 1.0f
++			0x00, 0x00, 0x20, 0xc0,           // -2.5f
++			0x34, 0x12,                       // 0x1234
++			0xcd, 0xab,                       // 0xabcd
++			0x78, 0x56, 0x34, 0x12,           // 0x12345678
++		};
++		TS_ASSERT_EQUALS(INFO::OK, io::Store(m_TestDir / "unpacked.bin", contents, sizeof(contents)));
++
++		CFileUnpacker unpacker;
++		unpacker.Read(VfsPath("unpacked.bin"), "TEST");
++		TS_ASSERT_EQUALS(unpacker.GetVersion(), (u32)1);
++
++		float floats[2];
++		unpacker.UnpackRawFloats(floats, 2);
++		TS_ASSERT_EQUALS(floats[0], 1.0f);
++		TS_ASSERT_EQUALS(floats[1], -2.5f);
++
++		u16 shorts[2];
++		unpacker.UnpackRawU16(shorts, 2);
++		TS_ASSERT_EQUALS(shorts[0], (u16)0x1234);
++		TS_ASSERT_EQUALS(shorts[1], (u16)0xabcd);
++
++		u32 ints[1];
++		unpacker.UnpackRawU32(ints, 1);
++		TS_ASSERT_EQUALS(ints[0], (u32)0x12345678);
++	}
++
++	void test_size_is_little_endian()
++	{
++		CFilePacker packer(1, "TEST");
++		packer.PackSize(0x12345678);
++		packer.Write(VfsPath("size.bin"));
++
++		std::vector<u8> data(16);
++		TS_ASSERT_EQUALS(INFO::OK, io::Load(m_TestDir / "size.bin", data.data(), data.size()));
++
++		const u8 expected[] = {
++			'T', 'E', 'S', 'T',                // magic
++			1, 0, 0, 0,                       // version
++			4, 0, 0, 0,                       // payload size
++			0x78, 0x56, 0x34, 0x12,           // 0x12345678
++		};
++		TS_ASSERT_SAME_DATA(data.data(), expected, sizeof(expected));
++
++		CFileUnpacker unpacker;
++		unpacker.Read(VfsPath("size.bin"), "TEST");
++		TS_ASSERT_EQUALS(unpacker.UnpackSize(), (size_t)0x12345678);
++	}
++};
+--- a/source/simulation2/serialization/BinarySerializer.cpp
++++ b/source/simulation2/serialization/BinarySerializer.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -27,6 +27,7 @@
+ #include "simulation2/serialization/SerializedScriptTypes.h"
+ 
+ #include <cmath>
++#include <cstring>
+ #include <js/Array.h>
+ #include <js/ArrayBuffer.h>
+ #include <js/Class.h>
+@@ -46,6 +47,7 @@
+ #include <jspubtd.h>
+ #include <mozilla/HashTable.h>
+ #include <mozilla/Maybe.h>
++#include <vector>
+ 
+ class JSObject;
+ 
+@@ -161,14 +163,15 @@ void CBinarySerializerScriptImpl::HandleScriptVal(const ScriptRequest& rq, JS::H
+ 		{
+ 			m_Serializer.NumberU8_Unbounded("type", SCRIPT_TYPE_ARRAY_BUFFER);
+ 
+-#if BYTE_ORDER != LITTLE_ENDIAN
+-#error TODO: need to convert JS ArrayBuffer data to little-endian
+-#endif
+-
+ 			u32 length = JS::GetArrayBufferByteLength(obj);
+ 			m_Serializer.NumberU32_Unbounded("buffer length", length);
+ 			JS::AutoCheckCannotGC nogc;
+ 			bool sharedMemory;
++			// The buffer's contents are stored in the machine's native byte
++			// order. Converting them would require knowing the element size
++			// of the views that use the buffer, and a single buffer can be
++			// shared by views of different element sizes, so there is no
++			// canonical byte order for its contents.
+ 			m_Serializer.RawBytes("buffer data", (const u8*)JS::GetArrayBufferData(obj, &sharedMemory, nogc), length);
+ 			break;
+ 		}
+@@ -452,10 +455,6 @@ void CBinarySerializerScriptImpl::HandleScriptVal(const ScriptRequest& rq, JS::H
+ 
+ void CBinarySerializerScriptImpl::ScriptString(const ScriptRequest& rq, const char* name, JS::HandleString string)
+ {
+-#if BYTE_ORDER != LITTLE_ENDIAN
+-#error TODO: probably need to convert JS strings to little-endian
+-#endif
+-
+ 	size_t length;
+ 	JS::AutoCheckCannotGC nogc;
+ 	// Serialize strings directly as UTF-16 or Latin1, to avoid expensive encoding conversions
+@@ -476,7 +475,19 @@ void CBinarySerializerScriptImpl::ScriptString(const ScriptRequest& rq, const ch
+ 		if (!chars)
+ 			throw PSERROR_Serialize_ScriptError("JS_GetTwoByteStringCharsAndLength failed");
+ 		m_Serializer.NumberU32_Unbounded("string length", (u32)length);
++#if BYTE_ORDER != LITTLE_ENDIAN
++		// UTF-16 code units are 16 bits wide, so they have to be stored in
++		// little-endian order to keep the serialized format portable.
++		std::vector<u8> buf(length * 2);
++		for (size_t i = 0; i < length; ++i)
++		{
++			const u16 c = to_le16((u16)chars[i]);
++			std::memcpy(&buf[i * 2], &c, sizeof(c));
++		}
++		m_Serializer.RawBytes(name, buf.data(), buf.size());
++#else
+ 		m_Serializer.RawBytes(name, (const u8*)chars, length*2);
++#endif
+ 	}
+ }
+ 
+--- a/source/simulation2/serialization/BinarySerializer.h
++++ b/source/simulation2/serialization/BinarySerializer.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -29,6 +29,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <js/AllocPolicy.h>
+ #include <js/GCHashTable.h>
+ #include <js/Id.h>
+@@ -193,12 +194,20 @@ protected:
+ 
+ 	virtual void PutNumber(const char* name, float value)
+ 	{
+-		m_Impl.Put(name, (const u8*)&value, sizeof(float));
++		// Store the IEEE-754 bit pattern in little-endian order.
++		uint32_t bits;
++		std::memcpy(&bits, &value, sizeof(bits));
++		bits = to_le32(bits);
++		m_Impl.Put(name, (const u8*)&bits, sizeof(bits));
+ 	}
+ 
+ 	virtual void PutNumber(const char* name, double value)
+ 	{
+-		m_Impl.Put(name, (const u8*)&value, sizeof(double));
++		// Store the IEEE-754 bit pattern in little-endian order.
++		uint64_t bits;
++		std::memcpy(&bits, &value, sizeof(bits));
++		bits = to_le64(bits);
++		m_Impl.Put(name, (const u8*)&bits, sizeof(bits));
+ 	}
+ 
+ 	virtual void PutNumber(const char* name, fixed value)
+--- a/source/simulation2/serialization/IDeserializer.cpp
++++ b/source/simulation2/serialization/IDeserializer.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -25,6 +25,8 @@
+ #include "lib/utf8.h"
+ #include "simulation2/system/Component.h"
+ 
++#include <cstring>
++
+ IDeserializer::~IDeserializer()
+ {
+ }
+@@ -139,12 +141,20 @@ void IDeserializer::NumberI32_Unbounded(const char* name, int32_t& out)
+ 
+ void IDeserializer::NumberFloat_Unbounded(const char* name, float& out)
+ {
+-	Get(name, (u8*)&out, sizeof(float));
++	// The bit pattern was stored in little-endian order.
++	uint32_t bits;
++	Get(name, (u8*)&bits, sizeof(bits));
++	bits = to_le32(bits);
++	std::memcpy(&out, &bits, sizeof(bits));
+ }
+ 
+ void IDeserializer::NumberDouble_Unbounded(const char* name, double& out)
+ {
+-	Get(name, (u8*)&out, sizeof(double));
++	// The bit pattern was stored in little-endian order.
++	uint64_t bits;
++	Get(name, (u8*)&bits, sizeof(bits));
++	bits = to_le64(bits);
++	std::memcpy(&out, &bits, sizeof(bits));
+ }
+ 
+ void IDeserializer::NumberFixed_Unbounded(const char* name, fixed& out)
+--- a/source/simulation2/serialization/StdDeserializer.cpp
++++ b/source/simulation2/serialization/StdDeserializer.cpp
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -407,9 +407,8 @@ JS::Value CStdDeserializer::ReadScriptVal(const char* /*name*/, JS::HandleObject
+ 		u32 length;
+ 		NumberU32_Unbounded("buffer length", length);
+ 
+-#if BYTE_ORDER != LITTLE_ENDIAN
+-#error TODO: need to convert JS ArrayBuffer data from little-endian
+-#endif
++		// The buffer's contents are stored in the machine's native byte
++		// order, so they can be used as they are.
+ 		void* bufferData = js_malloc(length);
+ 		ENSURE(bufferData);
+ 		RawBytes("buffer data", (u8*)bufferData, length);
+@@ -474,14 +473,15 @@ void CStdDeserializer::ReadStringUTF16(const char* name, std::u16string& str)
+ 	RequireBytesInStream(len*2);
+ 	str.resize(len);
+ 	Get(name, (u8*)str.data(), len*2);
++#if BYTE_ORDER != LITTLE_ENDIAN
++	// The code units were stored in little-endian order.
++	for (uint32_t i = 0; i < len; ++i)
++		str[i] = (char16_t)to_le16((u16)str[i]);
++#endif
+ }
+ 
+ void CStdDeserializer::ScriptString(const char* name, JS::MutableHandleString out)
+ {
+-#if BYTE_ORDER != LITTLE_ENDIAN
+-#error TODO: probably need to convert JS strings from little-endian
+-#endif
+-
+ 	ScriptRequest rq(m_ScriptInterface);
+ 
+ 	bool isLatin1;
+--- a/source/simulation2/tests/test_Serializer.h
++++ b/source/simulation2/tests/test_Serializer.h
+@@ -1,4 +1,4 @@
+-/* Copyright (C) 2025 Wildfire Games.
++/* Copyright (C) 2026 Wildfire Games.
+  * This file is part of 0 A.D.
+  *
+  * 0 A.D. is free software: you can redistribute it and/or modify
+@@ -19,6 +19,7 @@
+ 
+ #include "graphics/MapReader.h"
+ #include "graphics/Terrain.h"
++#include "lib/byte_order.h"
+ #include "lib/config2.h"
+ #include "lib/debug.h"
+ #include "lib/file/file_system.h"
+@@ -37,6 +38,7 @@
+ #include "simulation2/Simulation2.h"
+ #include "simulation2/serialization/DebugSerializer.h"
+ #include "simulation2/serialization/HashSerializer.h"
++#include "simulation2/serialization/SerializedScriptTypes.h"
+ #include "simulation2/serialization/StdDeserializer.h"
+ #include "simulation2/serialization/StdSerializer.h"
+ #include "simulation2/system/Component.h"
+@@ -258,6 +260,43 @@ public:
+ 		TS_ASSERT_EQUALS(stream.peek(), EOF);
+ 	}
+ 
++	// The serialized stream stores all its numbers in little-endian byte
++	// order, so that it can be read on any machine.
++	void test_Std_floats_are_little_endian()
++	{
++		ScriptInterface script("Test", "Test", g_ScriptContext);
++		std::stringstream stream;
++		CStdSerializer serialize(script, stream);
++
++		serialize.NumberFloat_Unbounded("f", 1.0f);
++		serialize.NumberDouble_Unbounded("d", 1.5);
++
++		// 1.0f is 0x3F800000, 1.5 is 0x3FF8000000000000
++		TS_ASSERT_STREAM(stream, 12,
++			"\x00\x00\x80\x3f"
++			"\x00\x00\x00\x00\x00\x00\xf8\x3f");
++	}
++
++	// UTF-16 strings are stored as little-endian code units.
++	void test_Std_utf16_string_is_little_endian()
++	{
++		ScriptInterface script("Test", "Test", g_ScriptContext);
++		ScriptRequest rq(script);
++
++		JS::RootedValue obj(rq.cx);
++		TS_ASSERT(script.Eval("\"\\u0100\"", &obj));
++
++		std::stringstream stream;
++		CStdSerializer serialize(script, stream);
++		serialize.ScriptVal("script", &obj);
++
++		TS_ASSERT_STREAM(stream, 8,
++			"\x04"		// SCRIPT_TYPE_STRING
++			"\x00"		// not Latin1
++			"\x01\x00\x00\x00"	// string length
++			"\x00\x01");	// U+0100, little-endian
++	}
++
+ 	void test_Hash_basic()
+ 	{
+ 		ScriptInterface script("Test", "Test", g_ScriptContext);
+@@ -576,6 +615,20 @@ public:
+ 			"({0:8192, 1:16384, 2:24576, 3:-32768, 4:-24576, 5:-16384, 6:-8192, 7:0})"
+ 		);
+ 
++		// The buffer's contents are stored in the machine's native byte order,
++		// so the Uint32Array view sees the Int16Array's values in a different
++		// order on big-endian machines.
++		const char* sharedValue = (BYTE_ORDER == LITTLE_ENDIAN) ? "32768" : "2147483648";
++		std::string expected = "["
++			"{0:-1, 1:-1, 2:-32768, 3:0, 4:-32768, 5:0, 6:-32768, 7:0}, "
++			"{0:4294967295, 1:";
++		expected += sharedValue;
++		expected += ", 2:";
++		expected += sharedValue;
++		expected += ", 3:";
++		expected += sharedValue;
++		expected += "}]";
++
+ 		helper_script_roundtrip("ArrayBuffer with Int16Array and Uint32Array",
+ 			"var buf = new ArrayBuffer(16);"
+ 			"var int16 = new Int16Array(buf);"
+@@ -584,10 +637,7 @@ public:
+ 			"var uint32 = new Uint32Array(buf);"
+ 			"uint32[0] = 4294967295;"
+ 			"[int16, uint32]",
+-		/* expected: */ "["
+-				"{0:-1, 1:-1, 2:-32768, 3:0, 4:-32768, 5:0, 6:-32768, 7:0}, "
+-				"{0:4294967295, 1:32768, 2:32768, 3:32768}"
+-			"]"
++		/* expected: */ expected.c_str()
+ 		);
+ 
+ 		helper_script_roundtrip("ArrayBuffer with complex structure",
