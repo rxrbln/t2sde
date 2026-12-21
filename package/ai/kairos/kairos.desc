@@ -1,0 +1,145 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/kairos/kairos.desc
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0
+# --- T2-COPYRIGHT-END ---
+
+[I] Agent workbench and terminal IDE for coding agents
+
+[T] Kairos is a desktop workbench and terminal IDE for coding agents. It
+[T] combines a Tauri/GTK desktop application with a local daemon, a CLI
+[T] and a Rust PTY host, and runs agents in isolated Git worktrees with
+[T] shared task memory. The package installs the desktop app, the CLI
+[T] wrapper and the bundled runtime under /usr/lib/Kairos.
+
+[U] https://github.com/haelyra/Kairos-IDE
+
+[A] Haelyra
+[M] Dennie Mahne <dennie.mahne@gmail.com>
+
+[C] extra/ai extra/development
+[F] CROSS
+[R] + x86-64
+
+# is there a need to add them like this?
+[E] add cargo gtk+ libayatana-appindicator
+[E] add librsvg libsoup3 procps rustc webkitgtk41
+
+[L] AGPL3
+[V] 374d191
+[P] X -----5---9 400.000
+
+[D] 3bfb5f4ad791c5c9b301fdd7e8a6c33bae73a325e7f870695f0018b0 kairos-374d191.tar.gz https://github.com/haelyra/Kairos-IDE/archive/374d191/
+[D] 050336fca057d14b29459de6ae10cd91dd2ed88335ef08a7eb6f687e node-v24.22.2-linux-x64.tar.gz https://nodejs.org/dist/v24.22.2/
+[D] cb88b20b2ddd3abf8af9b90ffcd0e698c62148bcd91dd5d82c2d371b pnpm-11.28.9.tgz https://registry.npmjs.org/pnpm/-/
+
+# The T2 recipe builds the upstream runtime and desktop app without Debian's
+# dpkg/dpkg-deb. The payload is staged by upstream assemble-daemon-payload.mjs
+# and then installed at the same paths the upstream .deb uses:
+#   /usr/bin/kairos              CLI wrapper
+#   /usr/bin/Kairos              desktop wrapper with T2/NVIDIA defaults
+#   /usr/lib/Kairos/Kairos       desktop binary
+#   /usr/lib/Kairos/daemon/      real runtime payload (pinned Node, CLI, kairosd)
+#
+# Upstream pins Node 24.22.2 for the runtime and pnpm 11.28.9 for the build; T2
+# has different system versions, so both pinned archives are unpacked into the
+# build directory and put first on PATH. The source tarball has no .git, so the
+# hotfix lets assemble-daemon-payload.mjs take the exact commit from the
+# environment instead of calling git.
+runmake=0 runcargo=0
+
+source_commit=374d19136b03f3d1689af60b06be31089f043c14
+
+kairos_build() {
+	local tool cache
+	tool="$PWD/.t2-toolchain"
+	cache="$PWD/.t2-cache"
+
+	rm -rf "$tool" "$cache"
+	mkdir -p "$tool/node/bin" "$tool/pnpm" "$cache/node-archives"
+
+	echo "Unpacking pinned Node 24.22.2 and pnpm 11.28.9 ..."
+	tar -xzf "$archdir/node-v24.22.2-linux-x64.tar.gz" -C "$tool/node" \
+		--strip-components=1 \
+		node-v24.22.2-linux-x64/bin/node node-v24.22.2-linux-x64/LICENSE
+	tar -xzf "$archdir/pnpm-11.28.9.tgz" -C "$tool/pnpm" --strip-components=1
+	ln -sf pnpm.mjs "$tool/pnpm/bin/pnpm"
+	ln -sf pnpx.mjs "$tool/pnpm/bin/pnpx"
+	cp -a "$archdir/node-v24.22.2-linux-x64.tar.gz" "$cache/node-archives/"
+
+	export PATH="$tool/node/bin:$tool/pnpm/bin:$PATH"
+	export KAIROS_CI_CACHE="$cache"
+	export KAIROS_SOURCE_COMMIT="$source_commit"
+	export VITE_KAIROS_APP_VERSION="$ver"
+	export CI=true
+
+	node --version
+	pnpm --version
+
+	echo "Installing pnpm workspace dependencies ..."
+	pnpm install --frozen-lockfile
+
+	echo "Building TypeScript, renderer and remote web app ..."
+	pnpm run build
+
+	echo "Assembling daemon runtime payload ..."
+	node apps/desktop/scripts/assemble-daemon-payload.mjs \
+		--payload real --version "$ver" --out apps/desktop/build/daemon
+
+	echo "Building Tauri desktop binary ..."
+	printf '{"version":"%s"}\n' "$ver" > "$PWD/.t2-tauri.json"
+	(
+		cd apps/desktop &&
+		CARGO_TARGET_DIR="$PWD/../../.t2-cargo-target-tauri" \
+			pnpm exec tauri build --no-bundle --config "$PWD/../../.t2-tauri.json"
+	)
+
+	test -x "$PWD/.t2-cargo-target-tauri/release/Kairos"
+	test -f "$PWD/apps/desktop/build/daemon/manifest.json"
+}
+hook_add premake 5 kairos_build
+
+kairos_install() {
+	local dest="$root/usr/lib/Kairos"
+
+	install -d -m 0755 "$root/usr/bin" "$dest" \
+		"$root$datadir/applications" \
+		"$root$datadir/icons/hicolor/32x32/apps" \
+		"$root$datadir/icons/hicolor/128x128/apps" \
+		"$root$datadir/icons/hicolor/256x256/apps" \
+		"$root$datadir/icons/hicolor/512x512/apps"
+
+	cp -a apps/desktop/build/daemon "$dest/daemon"
+	chmod -R u+rwX,go+rX,go-w "$dest/daemon"
+
+	install -m 0755 .t2-cargo-target-tauri/release/Kairos "$dest/Kairos"
+
+	cat > "$root/usr/bin/Kairos" <<-'EOT'
+		#!/bin/sh
+		# T2/NVIDIA defaults: GTK3 on Wayland can fail with a protocol error, and
+		# WebKitGTK's DMA-BUF renderer fails to create GBM buffers on NVIDIA.
+		export GDK_BACKEND="${GDK_BACKEND:-x11}"
+		export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+		exec /usr/lib/Kairos/Kairos "$@"
+	EOT
+	chmod 0755 "$root/usr/bin/Kairos"
+
+	cat > "$root/usr/bin/kairos" <<-'EOT'
+		#!/bin/sh
+		# The Kairos command line, from the installed package.
+		exec /usr/lib/Kairos/daemon/bin/kairos "$@"
+	EOT
+	chmod 0755 "$root/usr/bin/kairos"
+
+	install -m 0644 "$confdir/kairos.desktop" \
+		"$root$datadir/applications/kairos.desktop"
+	install -m 0644 apps/desktop/src-tauri/icons/32x32.png \
+		"$root$datadir/icons/hicolor/32x32/apps/kairos.png"
+	install -m 0644 apps/desktop/src-tauri/icons/128x128.png \
+		"$root$datadir/icons/hicolor/128x128/apps/kairos.png"
+	install -m 0644 apps/desktop/src-tauri/icons/128x128@2x.png \
+		"$root$datadir/icons/hicolor/256x256/apps/kairos.png"
+	install -m 0644 apps/desktop/src-tauri/icons/icon.png \
+		"$root$datadir/icons/hicolor/512x512/apps/kairos.png"
+}
+hook_add postmake 5 kairos_install
