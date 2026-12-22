@@ -1,0 +1,77 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/libsdl2/wayland-cursor-big-endian.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+Fix the byte order of Wayland cursors and window icons on big-endian machines
+
+The Wayland protocol defines WL_SHM_FORMAT_ARGB8888 as a 32-bit word in
+little-endian byte order ([31:0] A:R:G:B).  SDL_PremultiplyAlpha() returns
+the premultiplied pixels as a native ARGB8888 word, so on a big-endian
+machine the shm buffer of a client-provided cursor and of the window icon
+contains the bytes A,R,G,B instead of B,G,R,A.  The compositor reads the
+buffer as little endian and takes the blue channel as alpha: the cursor is
+invisible or garbled (e.g. in 0 A.D. on a big-endian PowerPC).
+
+Byte-swap the pixels on big-endian machines before the buffer is attached.
+This is a no-op on little-endian machines.
+
+diff -Nurp a/src/video/wayland/SDL_waylandmouse.c b/src/video/wayland/SDL_waylandmouse.c
+--- a/src/video/wayland/SDL_waylandmouse.c	2025-01-01 16:47:53.000000000 +0100
++++ b/src/video/wayland/SDL_waylandmouse.c	2026-12-22 18:51:55.150456399 +0100
+@@ -318,6 +318,7 @@ static SDL_Cursor *Wayland_CreateCursor(
+         SDL_PremultiplyAlpha(surface->w, surface->h,
+                              surface->format->format, surface->pixels, surface->pitch,
+                              SDL_PIXELFORMAT_ARGB8888, data->shmBuffer.shm_data, surface->w * 4);
++        Wayland_SwapARGB8888Pixels((Uint32 *)data->shmBuffer.shm_data, surface->w, surface->h);
+ 
+         data->surface = wl_compositor_create_surface(wd->compositor);
+         wl_surface_set_user_data(data->surface, NULL);
+diff -Nurp a/src/video/wayland/SDL_waylandshmbuffer.c b/src/video/wayland/SDL_waylandshmbuffer.c
+--- a/src/video/wayland/SDL_waylandshmbuffer.c	2025-01-01 16:47:53.000000000 +0100
++++ b/src/video/wayland/SDL_waylandshmbuffer.c	2026-12-22 18:51:55.150333240 +0100
+@@ -154,6 +154,20 @@ int Wayland_AllocSHMBuffer(int width, in
+     return 0;
+ }
+ 
++void Wayland_SwapARGB8888Pixels(Uint32 *pixels, int width, int height)
++{
++#if SDL_BYTEORDER == SDL_BIG_ENDIAN
++    int i, count = width * height;
++    for (i = 0; i < count; ++i) {
++        pixels[i] = SDL_Swap32(pixels[i]);
++    }
++#else
++    (void)pixels;
++    (void)width;
++    (void)height;
++#endif
++}
++
+ void Wayland_ReleaseSHMBuffer(struct Wayland_SHMBuffer *shmBuffer)
+ {
+     if (shmBuffer) {
+diff -Nurp a/src/video/wayland/SDL_waylandshmbuffer.h b/src/video/wayland/SDL_waylandshmbuffer.h
+--- a/src/video/wayland/SDL_waylandshmbuffer.h	2025-01-01 16:47:53.000000000 +0100
++++ b/src/video/wayland/SDL_waylandshmbuffer.h	2026-12-22 18:51:55.150120317 +0100
+@@ -31,4 +31,7 @@ struct Wayland_SHMBuffer
+ extern int Wayland_AllocSHMBuffer(int width, int height, struct Wayland_SHMBuffer *shmBuffer);
+ extern void Wayland_ReleaseSHMBuffer(struct Wayland_SHMBuffer *shmBuffer);
+ 
++/* Convert native-endian ARGB8888 pixels to the little-endian layout of WL_SHM_FORMAT_ARGB8888 */
++extern void Wayland_SwapARGB8888Pixels(Uint32 *pixels, int width, int height);
++
+ #endif
+\ No newline at end of file
+diff -Nurp a/src/video/wayland/SDL_waylandwindow.c b/src/video/wayland/SDL_waylandwindow.c
+--- a/src/video/wayland/SDL_waylandwindow.c	2025-01-06 23:20:10.000000000 +0100
++++ b/src/video/wayland/SDL_waylandwindow.c	2026-12-22 18:51:55.150668693 +0100
+@@ -2235,6 +2235,7 @@ void Wayland_SetWindowIcon(SDL_VideoDevi
+         return;
+     }
+     SDL_PremultiplyAlpha(icon->w, icon->h, icon->format->format, icon->pixels, icon->pitch, SDL_PIXELFORMAT_ARGB8888, wind->icon.shm_data, icon->w * 4);
++    Wayland_SwapARGB8888Pixels((Uint32 *)wind->icon.shm_data, icon->w, icon->h);
+     wind->xdg_toplevel_icon_v1 = xdg_toplevel_icon_manager_v1_create_icon(viddata->xdg_toplevel_icon_manager_v1);
+     xdg_toplevel_icon_v1_add_buffer(wind->xdg_toplevel_icon_v1, wind->icon.wl_buffer, 1);
+ #ifdef HAVE_LIBDECOR_H
