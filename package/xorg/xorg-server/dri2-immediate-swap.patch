@@ -1,0 +1,81 @@
+# --- T2-COPYRIGHT-BEGIN ---
+# t2/package/*/xorg-server/dri2-immediate-swap.patch
+# Copyright (C) 2026 The T2 SDE Project
+# SPDX-License-Identifier: GPL-2.0 or patched project license
+# --- T2-COPYRIGHT-END ---
+
+Swap interval 0 (async) swaps through the DDX's ScheduleSwap when it opts in
+(DRI2InfoRec version 10, ScheduleImmediateSwap): DRI2SwapBuffers blitted them
+unconditionally, so full screen GL could not page flip without waiting for vblank.
+Without the flag nothing changes for any DDX.
+
+--- xorg-server/hw/xfree86/dri2/dri2.h	2026-11-15 19:33:50.054022705 +0100
++++ xorg-server/hw/xfree86/dri2/dri2.h	2026-11-15 19:33:50.063486365 +0100
+@@ -205,7 +205,7 @@ typedef int (*DRI2GetParamProcPtr) (Clie
+ /**
+  * Version of the DRI2InfoRec structure defined in this header
+  */
+-#define DRI2INFOREC_VERSION 9
++#define DRI2INFOREC_VERSION 10
+ 
+ typedef struct {
+     unsigned int version;       /**< Version of this struct */
+@@ -252,6 +252,11 @@ typedef struct {
+     DRI2CreateBuffer2ProcPtr CreateBuffer2;
+     DRI2DestroyBuffer2ProcPtr DestroyBuffer2;
+     DRI2CopyRegion2ProcPtr CopyRegion2;
++
++    /* added in version 10 */
++    /* ScheduleSwap also takes swap interval 0 swaps (target_msc, divisor and */
++    /* remainder 0): the DDX swaps at once, e.g. by an async page flip */
++    Bool ScheduleImmediateSwap;
+ } DRI2InfoRec, *DRI2InfoPtr;
+ 
+ extern _X_EXPORT Bool DRI2ScreenInit(ScreenPtr pScreen, DRI2InfoPtr info);
+--- xorg-server/hw/xfree86/dri2/dri2.c	2026-11-15 19:33:50.054022705 +0100
++++ xorg-server/hw/xfree86/dri2/dri2.c	2026-11-15 19:34:00.039596839 +0100
+@@ -116,6 +116,7 @@ typedef struct _DRI2Screen {
+     DRI2DestroyBufferProcPtr DestroyBuffer;
+     DRI2CopyRegionProcPtr CopyRegion;
+     DRI2ScheduleSwapProcPtr ScheduleSwap;
++    Bool ScheduleImmediateSwap;
+     DRI2GetMSCProcPtr GetMSC;
+     DRI2ScheduleWaitMSCProcPtr ScheduleWaitMSC;
+     DRI2AuthMagic2ProcPtr AuthMagic;
+@@ -1139,8 +1140,9 @@ DRI2SwapBuffers(ClientPtr client, Drawab
+         return BadDrawable;
+     }
+ 
+-    /* Old DDX or no swap interval, just blit */
+-    if (!ds->ScheduleSwap || !pPriv->swap_interval || pPriv->prime_id) {
++    /* Old DDX or no swap interval (unless the DDX swaps those itself), just blit */
++    if (!ds->ScheduleSwap || pPriv->prime_id ||
++        (!pPriv->swap_interval && !ds->ScheduleImmediateSwap)) {
+         BoxRec box;
+         RegionRec region;
+ 
+@@ -1162,7 +1164,13 @@ DRI2SwapBuffers(ClientPtr client, Drawab
+      * In the simple glXSwapBuffers case, all params will be 0, and we just
+      * need to schedule a swap for the last swap target + the swap interval.
+      */
+-    if (target_msc == 0 && divisor == 0 && remainder == 0) {
++    if (!pPriv->swap_interval) {
++        /* immediate swap: the DDX swaps at once (ScheduleImmediateSwap) */
++        target_msc = 0;
++        divisor = 0;
++        remainder = 0;
++    }
++    else if (target_msc == 0 && divisor == 0 && remainder == 0) {
+         /* If the current vblank count of the drawable's crtc is lower
+          * than the count stored in last_swap_target from a previous swap
+          * then reinitialize last_swap_target to the current crtc's msc,
+@@ -1587,6 +1595,9 @@ DRI2ScreenInit(ScreenPtr pScreen, DRI2In
+         ds->CopyRegion2 = info->CopyRegion2;
+     }
+ 
++    if (info->version >= 10)
++        ds->ScheduleImmediateSwap = info->ScheduleImmediateSwap && info->ScheduleSwap;
++
+     /*
+      * if the driver doesn't provide an AuthMagic function or the info struct
+      * version is too low, call through LegacyAuthMagic
